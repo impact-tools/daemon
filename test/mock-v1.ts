@@ -1,0 +1,152 @@
+/**
+ * A scripted OpenAI-compatible /v1 that streams exactly like Impact's gateway
+ * (impact-relay packages/gateway/src/llm/protocols/Chat.ts): a role frame first, `reasoning_content` / `content` /
+ * `tool_calls` deltas (arguments in pieces), `: keep-alive` comments, a finish frame, then (with
+ * `stream_options.include_usage`) a `choices: []` usage frame with cached/reasoning details and `cost`, then [DONE];
+ * `x-request-id: gen_…` and a 401 on a wrong key.
+ *
+ * When the last user message contains IMPACTD_SMOKE the "model" drives a 3-step agent turn:
+ *   1. the read tool on `file`, 2. a shell command, 3. a final answer quoting both results.
+ */
+export interface MockRequest {
+  readonly path: string
+  readonly authOk: boolean
+  readonly headerNames: ReadonlyArray<string>
+  readonly userAgent: string | null
+  readonly stream?: boolean
+  readonly includeUsage?: boolean
+  readonly tools?: ReadonlyArray<string>
+}
+
+type Msg = { role: string; content?: unknown }
+type Tool = { type: "function"; function: { name: string; parameters?: { properties?: Record<string, unknown> } } }
+
+const text = (content: unknown): string =>
+  typeof content === "string"
+    ? content
+    : Array.isArray(content)
+      ? content.map((p: { text?: unknown }) => (typeof p?.text === "string" ? p.text : "")).join("")
+      : ""
+
+const pickTool = (tools: ReadonlyArray<Tool>, names: ReadonlyArray<string>) =>
+  names.map((n) => tools.find((t) => t.function.name === n)).find(Boolean) ??
+  tools.find((t) => names.some((n) => t.function.name.toLowerCase().includes(n)))
+
+/** Tool arguments from the tool's own JSON schema, so a renamed field still gets a value. */
+const argsFor = (tool: Tool, want: Record<string, string>) => {
+  const props = Object.keys(tool.function.parameters?.properties ?? {})
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(want)) {
+    const hit = props.find((p) => p === k) ?? props.find((p) => p.toLowerCase().includes(k.toLowerCase()))
+    if (hit) out[hit] = v
+  }
+  return out
+}
+
+/** Prints only the NAMES of credential-looking variables the agent's shell can see, never values. */
+export const SHELL_PROBE =
+  "echo SHELL_OK $((6*7)); echo ENV_NAMES:$(env | cut -d= -f1 | grep -E '^(IMPACT|OPENAI|ANTHROPIC)' | tr '\\n' ' ')"
+
+export const startMockV1 = (options: { readonly key: string; readonly file: string }) => {
+  const requests: Array<MockRequest> = []
+  let seq = 0
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    idleTimeout: 60,
+    async fetch(req) {
+      const url = new URL(req.url)
+      const authOk = req.headers.get("authorization") === `Bearer ${options.key}`
+      const base = { path: url.pathname, authOk, headerNames: [...req.headers.keys()], userAgent: req.headers.get("user-agent") }
+      if (url.pathname !== "/v1/chat/completions") {
+        requests.push(base)
+        return new Response("not found", { status: 404 })
+      }
+      if (!authOk) {
+        requests.push(base)
+        return Response.json(
+          { error: { message: "Invalid API key", type: "invalid_request_error", code: "invalid_api_key" } },
+          { status: 401 },
+        )
+      }
+      const body = (await req.json()) as {
+        model: string
+        stream?: boolean
+        stream_options?: { include_usage?: boolean }
+        messages: Array<Msg>
+        tools?: Array<Tool>
+      }
+      const tools = body.tools ?? []
+      requests.push({
+        ...base,
+        ...(body.stream === undefined ? {} : { stream: body.stream }),
+        ...(body.stream_options?.include_usage === undefined ? {} : { includeUsage: body.stream_options.include_usage }),
+        tools: tools.map((t) => t.function.name),
+      })
+      const toolResults = body.messages.filter((m) => m.role === "tool")
+      const lastUser = [...body.messages].reverse().find((m) => m.role === "user")
+      const id = `gen_mock${(++seq).toString().padStart(6, "0")}`
+
+      let plan: { reasoning?: string; text?: string; call?: { name: string; args: Record<string, unknown> } }
+      if (!(tools.length > 0 && text(lastUser?.content).includes("IMPACTD_SMOKE"))) plan = { text: "Smoke session" }
+      else if (toolResults.length === 0) {
+        const read = pickTool(tools, ["read", "read_file", "view"])
+        plan = read
+          ? { reasoning: "Read the file first.", call: { name: read.function.name, args: argsFor(read, { filePath: options.file, path: options.file }) } }
+          : { text: `NO_READ_TOOL among ${tools.map((t) => t.function.name).join(",")}` }
+      } else if (toolResults.length === 1) {
+        const sh = pickTool(tools, ["bash", "shell", "run_shell", "exec"])
+        plan = sh
+          ? { reasoning: "Now a shell command.", call: { name: sh.function.name, args: argsFor(sh, { command: SHELL_PROBE, description: "smoke shell check" }) } }
+          : { text: `NO_SHELL_TOOL among ${tools.map((t) => t.function.name).join(",")}` }
+      } else {
+        const seen = toolResults.map((m) => text(m.content))
+        plan = { text: `DONE. read→${JSON.stringify(seen[0]?.slice(0, 120))} shell→${JSON.stringify(seen[1]?.slice(0, 160))}` }
+      }
+
+      const created = Math.floor(Date.now() / 1000)
+      const envelope = (fields: Record<string, unknown>) =>
+        `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model: body.model, ...fields })}\n\n`
+      const chunk = (delta: Record<string, unknown>, finish: string | null = null) =>
+        envelope({ choices: [{ index: 0, delta, finish_reason: finish }] })
+      const usage = {
+        prompt_tokens: 1200 + body.messages.length * 10,
+        prompt_tokens_details: { cached_tokens: 1000 },
+        completion_tokens: 42,
+        completion_tokens_details: { reasoning_tokens: plan.reasoning ? 8 : 0 },
+        total_tokens: 1242 + body.messages.length * 10,
+        cost: 0.000123,
+      }
+      if (body.stream === false) {
+        return Response.json(
+          { id, object: "chat.completion", created, model: body.model, choices: [{ index: 0, message: { role: "assistant", content: plan.text ?? "" }, finish_reason: "stop" }], usage },
+          { headers: { "x-request-id": id } },
+        )
+      }
+      const frames: Array<string> = [chunk({ role: "assistant", content: "" })]
+      if (plan.reasoning) for (const w of plan.reasoning.split(/(?<= )/)) frames.push(chunk({ reasoning_content: w }))
+      frames.push(": keep-alive\n\n")
+      if (plan.text) for (const w of plan.text.match(/.{1,24}/gs) ?? []) frames.push(chunk({ content: w }))
+      if (plan.call) {
+        frames.push(chunk({ tool_calls: [{ index: 0, id: `call_${id}`, type: "function", function: { name: plan.call.name, arguments: "" } }] }))
+        for (const piece of JSON.stringify(plan.call.args).match(/.{1,16}/gs) ?? [])
+          frames.push(chunk({ tool_calls: [{ index: 0, function: { arguments: piece } }] }))
+      }
+      frames.push(chunk({}, plan.call ? "tool_calls" : "stop"))
+      if (body.stream_options?.include_usage) frames.push(envelope({ choices: [], usage }))
+      frames.push("data: [DONE]\n\n")
+      const encoder = new TextEncoder()
+      const stream = new ReadableStream({
+        async start(controller) {
+          for (const frame of frames) {
+            controller.enqueue(encoder.encode(frame))
+            await Bun.sleep(2)
+          }
+          controller.close()
+        },
+      })
+      return new Response(stream, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache", "x-request-id": id } })
+    },
+  })
+  return { url: `http://127.0.0.1:${server.port}/v1`, requests, stop: () => server.stop(true) }
+}

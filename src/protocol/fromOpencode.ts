@@ -1,0 +1,312 @@
+/**
+ * opencode 2.4.3 bus/log events -> CodeEvent envelopes, per session. The daemon runs one Mapper per
+ * session it serves; the same Mapper also tracks what is still open (streaming parts, asks, status,
+ * usage) so a joining client gets it in `Synced`.
+ */
+import type { CodeEnvelope, CodeEvent } from "./CodeEvent.ts"
+
+/** The shape both `GET /api/event` (bus) and `GET /api/experimental/session/:id/log` deliver. */
+export interface OcEvent {
+  readonly type: string
+  readonly created?: number
+  readonly durable?: { readonly aggregateID: string; readonly seq: number }
+  readonly data?: any
+}
+
+const tokens = (t: any) => ({
+  input: t?.input ?? 0,
+  output: t?.output ?? 0,
+  reasoning: t?.reasoning ?? 0,
+  cacheRead: t?.cache?.read ?? 0,
+  cacheWrite: t?.cache?.write ?? 0,
+})
+const failure = (e: any) => ({ type: String(e?.type ?? "unknown"), message: String(e?.message ?? "") })
+const content = (c: any): any[] =>
+  (Array.isArray(c) ? c : []).map((p: any) =>
+    p?.type === "text" ? { _tag: "Text", text: String(p.text ?? "") } : { _tag: "Media", mime: String(p?.mime ?? p?.mediaType ?? "application/octet-stream"), uri: String(p?.uri ?? p?.url ?? "") },
+  )
+const permissionAsk = (d: any) => ({
+  requestId: d.id,
+  ...(d.source?.type === "tool" ? { callId: d.source.id, messageId: d.source.messageID } : {}),
+  action: d.action,
+  resources: d.resources ?? [],
+  wouldSave: d.save ?? [],
+})
+const formAsk = (f: any) => ({
+  formId: f.id,
+  ...(f.metadata?.tool ? { callId: f.metadata.tool.id, messageId: f.metadata.tool.messageID } : {}),
+  title: f.title ?? "",
+  kind: f.metadata?.kind === "question" ? ("question" as const) : ("form" as const),
+  fields: (f.fields ?? []).map((x: any) => ({
+    key: x.key,
+    title: x.title ?? x.key,
+    ...(x.description !== undefined ? { description: x.description } : {}),
+    kind: x.type === "external" ? "string" : x.type,
+    ...(x.options ? { options: x.options.map((o: any) => ({ value: String(o.value), label: String(o.label ?? o.value), ...(o.description !== undefined ? { description: o.description } : {}) })) } : {}),
+    ...(x.custom !== undefined ? { custom: x.custom } : {}),
+  })),
+})
+
+/** opencode type -> CodeEvent, or undefined when it has no place in the transcript. */
+export function translate(e: OcEvent, sessionId: string): CodeEvent | undefined {
+  const d = e.data ?? {}
+  switch (e.type) {
+    case "session.created":
+      return d.parentID && d.sessionID !== sessionId
+        ? undefined
+        : { _tag: "SessionCreated", title: d.title ?? "", directory: d.location?.directory ?? "", ...(d.agent ? { agent: d.agent } : {}), ...(d.parentID ? { parentId: d.parentID } : {}) } as any
+    case "session.renamed":
+      return { _tag: "SessionRenamed", title: d.title ?? "" }
+    case "session.archived":
+      return { _tag: "SessionArchived", archived: true }
+    case "session.unarchived":
+      return { _tag: "SessionArchived", archived: false }
+    case "session.deleted":
+      return { _tag: "SessionDeleted" }
+    case "session.agent.selected":
+      return { _tag: "AgentSelected", agent: d.agent }
+    case "session.model.selected":
+      return { _tag: "ModelSelected", provider: d.model?.providerID, model: d.model?.id, ...(d.model?.variant ? { variant: d.model.variant } : {}) } as any
+    case "session.inbox.enqueued":
+      return d.item?.type === "user"
+        ? ({ _tag: "UserQueued", messageId: d.inboxID, text: d.item.payload?.text ?? "", delivery: d.item.delivery ?? "steer" } as any)
+        : d.item?.type === "synthetic"
+          ? ({ _tag: "Notice", kind: String(d.item.payload?.metadata?.notice ?? d.item.payload?.metadata?.kind ?? "synthetic"), text: d.item.payload?.text ?? "" } as any)
+          : undefined
+    case "session.inbox.delivered":
+      return { _tag: "UserDelivered", messageId: d.inboxID }
+    case "session.inbox.cancelled":
+      return { _tag: "UserCancelled", messageId: d.inboxID }
+    case "session.synthetic":
+      return { _tag: "Notice", kind: String(d.metadata?.notice ?? "synthetic"), text: d.text ?? "" }
+    case "session.execution.started":
+      return { _tag: "TurnStarted" }
+    case "session.execution.succeeded":
+      return { _tag: "TurnEnded", outcome: "succeeded" }
+    case "session.execution.failed":
+      return { _tag: "TurnEnded", outcome: "failed", error: failure(d.error) }
+    case "session.execution.interrupted":
+      return { _tag: "TurnEnded", outcome: "interrupted", reason: d.reason }
+    case "session.step.started":
+      return { _tag: "StepStarted", messageId: d.assistantMessageID, agent: d.agent, provider: d.model?.providerID, model: d.model?.id } as any
+    case "session.step.ended":
+      return { _tag: "StepEnded", messageId: d.assistantMessageID, finish: d.finish, tokens: tokens(d.tokens), ...(d.cost !== undefined ? { cost: d.cost } : {}), files: (d.files ?? []).map((f: any) => (typeof f === "string" ? f : f.path ?? f.file)) } as any
+    case "session.step.failed":
+      return { _tag: "StepFailed", messageId: d.assistantMessageID, error: failure(d.error), ...(d.tokens ? { tokens: tokens(d.tokens) } : {}), ...(d.cost !== undefined ? { cost: d.cost } : {}) } as any
+    case "session.retry.scheduled":
+      return { _tag: "RetryScheduled", attempt: d.attempt ?? 0, at: d.at ?? d.time ?? 0, message: String(d.error?.message ?? d.message ?? "") }
+    case "session.text.started":
+      return { _tag: "TextStarted", messageId: d.assistantMessageID, part: d.ordinal }
+    case "session.text.delta":
+      return { _tag: "TextDelta", messageId: d.assistantMessageID, part: d.ordinal, delta: d.delta }
+    case "session.text.ended":
+      return { _tag: "TextEnded", messageId: d.assistantMessageID, part: d.ordinal, text: d.text }
+    case "session.reasoning.started":
+      return { _tag: "ReasoningStarted", messageId: d.assistantMessageID, part: d.ordinal }
+    case "session.reasoning.delta":
+      return { _tag: "ReasoningDelta", messageId: d.assistantMessageID, part: d.ordinal, delta: d.delta }
+    case "session.reasoning.ended":
+      return { _tag: "ReasoningEnded", messageId: d.assistantMessageID, part: d.ordinal, text: d.text }
+    case "session.tool.input.started":
+      return { _tag: "ToolStarted", messageId: d.assistantMessageID, callId: d.id, name: d.name }
+    case "session.tool.input.delta":
+      return { _tag: "ToolInputDelta", messageId: d.assistantMessageID, callId: d.id, delta: d.delta ?? d.text ?? "" }
+    case "session.tool.called":
+      return { _tag: "ToolCalled", messageId: d.assistantMessageID, callId: d.id, input: d.input, providerExecuted: d.executed === true }
+    case "session.tool.progress":
+      return { _tag: "ToolProgress", messageId: d.assistantMessageID, callId: d.id, metadata: d.metadata }
+    case "session.tool.success":
+      return { _tag: "ToolSucceeded", messageId: d.assistantMessageID, callId: d.id, content: content(d.content), ...(d.metadata !== undefined ? { metadata: d.metadata } : {}) } as any
+    case "session.tool.failed":
+      return { _tag: "ToolFailed", messageId: d.assistantMessageID, callId: d.id, error: failure(d.error) }
+    case "permission.asked":
+      return { _tag: "PermissionAsked", ask: permissionAsk(d) } as any
+    case "permission.replied":
+      return { _tag: "PermissionResolved", requestId: d.requestID, decision: d.reply }
+    case "form.created":
+      return { _tag: "FormAsked", ask: formAsk(d.form) } as any
+    case "form.replied":
+      return { _tag: "FormResolved", formId: d.id, outcome: "answered" }
+    case "form.cancelled":
+      return { _tag: "FormResolved", formId: d.id, outcome: "dismissed" }
+    case "session.usage.updated":
+      return { _tag: "Usage", cost: d.cost ?? 0, tokens: tokens(d.tokens) }
+    case "session.compaction.started":
+      return { _tag: "CompactionStarted" }
+    case "session.compaction.ended":
+      return { _tag: "CompactionEnded", ok: true }
+    case "session.compaction.failed":
+      return { _tag: "CompactionEnded", ok: false }
+    case "session.revert.staged":
+      return { _tag: "RevertChanged", state: "staged" }
+    case "session.revert.cleared":
+      return { _tag: "RevertChanged", state: "cleared" }
+    case "session.revert.committed":
+      return { _tag: "RevertChanged", state: "committed" }
+    default:
+      return undefined
+  }
+}
+
+/**
+ * Deliberately dropped (no transcript meaning, or internal): step.first-token, step.streamed,
+ * instructions.updated, tool.input.ended (ToolCalled carries the parsed input), session.viewed,
+ * metadata.updated, permissions, usage.recorded, message.content.updated, inbox.delivery.changed,
+ * forked/moved (later), shell.*, experimental.job.updated (ToolProgress/ToolSucceeded cover the tool),
+ * and every non-session bus event (*.updated catalogs, project, vcs, pty).
+ */
+export const DROPPED = new Set([
+  "session.step.first-token",
+  "session.step.streamed",
+  "session.instructions.updated",
+  "session.tool.input.ended",
+  "session.viewed",
+  "session.metadata.updated",
+  "session.permissions",
+  "session.usage.recorded",
+  "session.message.content.updated",
+  "session.inbox.delivery.changed",
+  "session.compaction.delta",
+])
+
+export interface Open {
+  readonly parts: Map<string, any>
+  readonly permissions: Map<string, any>
+  readonly forms: Map<string, any>
+  status: any
+  usage: { cost: number; tokens: any } | null
+}
+
+/** One per session: assigns (seq, live) and keeps what is open for Synced. */
+export class Mapper {
+  head = -1
+  live = 0
+  readonly open: Open = { parts: new Map(), permissions: new Map(), forms: new Map(), status: { _tag: "Idle" }, usage: null }
+  constructor(readonly sessionId: string) {}
+
+  /** Feed one bus event (any session); returns the envelope for this session, if any. */
+  push(e: OcEvent, now: number): CodeEnvelope | undefined {
+    const d = e.data ?? {}
+    // child sessions announce themselves in the parent's stream
+    if (e.type === "session.created" && d.parentID === this.sessionId) {
+      return this.wrap(e, { _tag: "ChildSession", childId: d.sessionID, title: d.title ?? "", ...(d.agent ? { agent: d.agent } : {}) } as any, now)
+    }
+    const sid = d.sessionID ?? d.form?.sessionID
+    if (sid !== this.sessionId) return undefined
+    if (e.durable) {
+      if (e.durable.seq <= this.head) return undefined // already applied (replay/live overlap)
+      this.head = e.durable.seq
+      this.live = 0
+    }
+    const ev = translate(e, this.sessionId)
+    if (!ev) return undefined
+    this.track(ev, now)
+    return this.wrap(e, ev, now)
+  }
+
+  private wrap(e: OcEvent, event: CodeEvent, now: number): CodeEnvelope {
+    const durable = e.durable !== undefined
+    return { sessionId: this.sessionId as any, seq: this.head, live: durable ? 0 : ++this.live, at: e.created ?? now, event }
+  }
+
+  private track(ev: any, now: number) {
+    const o = this.open
+    const key = (k: string, m: string, p: number | string) => `${k}:${m}:${p}`
+    switch (ev._tag) {
+      case "TextStarted":
+        o.parts.set(key("T", ev.messageId, ev.part), { _tag: "Text", messageId: ev.messageId, part: ev.part, text: "" })
+        break
+      case "TextDelta": {
+        const p = o.parts.get(key("T", ev.messageId, ev.part))
+        if (p) p.text += ev.delta
+        break
+      }
+      case "TextEnded":
+        o.parts.delete(key("T", ev.messageId, ev.part))
+        break
+      case "ReasoningStarted":
+        o.parts.set(key("R", ev.messageId, ev.part), { _tag: "Reasoning", messageId: ev.messageId, part: ev.part, text: "" })
+        break
+      case "ReasoningDelta": {
+        const p = o.parts.get(key("R", ev.messageId, ev.part))
+        if (p) p.text += ev.delta
+        break
+      }
+      case "ReasoningEnded":
+        o.parts.delete(key("R", ev.messageId, ev.part))
+        break
+      case "ToolStarted":
+        o.parts.set(key("C", ev.messageId, ev.callId), { _tag: "ToolInput", messageId: ev.messageId, callId: ev.callId, name: ev.name, text: "" })
+        break
+      case "ToolCalled": {
+        const p = o.parts.get(key("C", ev.messageId, ev.callId))
+        o.parts.set(key("C", ev.messageId, ev.callId), { _tag: "ToolRunning", messageId: ev.messageId, callId: ev.callId, name: p?.name ?? "?" })
+        break
+      }
+      case "ToolProgress": {
+        const p = o.parts.get(key("C", ev.messageId, ev.callId))
+        if (p) p.progress = ev.metadata
+        break
+      }
+      case "ToolSucceeded":
+      case "ToolFailed":
+        o.parts.delete(key("C", ev.messageId, ev.callId))
+        break
+      case "PermissionAsked":
+        o.permissions.set(ev.ask.requestId, ev.ask)
+        break
+      case "PermissionResolved":
+        o.permissions.delete(ev.requestId)
+        break
+      case "FormAsked":
+        o.forms.set(ev.ask.formId, ev.ask)
+        break
+      case "FormResolved":
+        o.forms.delete(ev.formId)
+        break
+      case "Usage":
+        o.usage = { cost: ev.cost, tokens: ev.tokens }
+        break
+      case "StepEnded":
+      case "StepFailed": {
+        // durable usage: a client that only replays the log still gets the session totals in Synced
+        if (!ev.tokens && ev.cost === undefined) break
+        const u = o.usage ?? { cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 } }
+        const t = ev.tokens ?? {}
+        o.usage = {
+          cost: u.cost + (ev.cost ?? 0),
+          tokens: Object.fromEntries(Object.entries(u.tokens).map(([k, v]) => [k, (v as number) + (t[k] ?? 0)])),
+        }
+        break
+      }
+      case "TurnStarted":
+        o.status = { _tag: "Busy", since: now }
+        break
+      case "TurnEnded":
+        o.status = { _tag: "Idle" }
+        // a turn that ends drops whatever it left open (opencode ends parts before the terminal event)
+        o.parts.clear()
+        break
+    }
+  }
+
+  synced(): CodeEnvelope {
+    const o = this.open
+    const asks = o.permissions.size + o.forms.size
+    return {
+      sessionId: this.sessionId as any,
+      seq: this.head,
+      live: ++this.live,
+      at: Date.now(),
+      event: {
+        _tag: "Synced",
+        head: this.head >= 0 ? this.head : null,
+        open: [...o.parts.values()].map((p) => ({ ...p })),
+        permissions: [...o.permissions.values()],
+        forms: [...o.forms.values()],
+        status: asks > 0 ? { _tag: "WaitingForYou", asks } : o.status,
+        usage: o.usage,
+      } as any,
+    }
+  }
+}
