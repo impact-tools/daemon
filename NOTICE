@@ -1,2 +1,6 @@
 impactd embeds opencode (https://github.com/anomalyco/opencode), MIT License, Copyright (c) 2025 opencode.
 The files in patches/ are taken from the opencode repository under the same license.
+
+src/channel/ is a copy of Impact's code-channel package, which contains code derived from Impact Desktop, a fork of
+Paseo (https://github.com/getpaseo/paseo), Copyright (c) 2025-present Mohamed Boudra, Apache License 2.0. Its notice
+and the license text are in src/channel/NOTICE and src/channel/LICENSE-APACHE-2.0.

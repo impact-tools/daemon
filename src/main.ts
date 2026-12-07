@@ -15,7 +15,7 @@ import { Command, Flag } from "effect/cli"
 import { homedir } from "node:os"
 import path from "node:path"
 import pkg from "../package.json" with { type: "json" }
-import { type EgressRecord, makeEgress } from "./egress.ts"
+import { type EgressRecord, makeEgress, userAgent } from "./egress.ts"
 import { absolutePath, Engine, ENGINE } from "./engine.ts"
 import { readKeyFromStdin, refuseKeyInEnvironment } from "./key.ts"
 
@@ -43,7 +43,13 @@ const engineLayer = Effect.fnUntraced(function* (options: {
   yield* refuseKeyInEnvironment
   const key = yield* readKeyFromStdin
   const callTag = crypto.randomUUID()
-  const egress = makeEgress({ inferenceBaseUrl: options.inference, key, callTag, onRecord: options.onRecord })
+  const egress = makeEgress({
+    inferenceBaseUrl: options.inference,
+    key,
+    callTag,
+    userAgent: userAgent(pkg.version, ENGINE),
+    onRecord: options.onRecord,
+  })
   globalThis.fetch = Object.assign(egress.global, { preconnect: () => undefined }) as typeof fetch
   return {
     key,

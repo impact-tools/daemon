@@ -1,0 +1,4 @@
+# Byte-for-byte copies from the impact-relay monorepo (`bun run contract:sync`): no line-ending conversion on any
+# checkout, so they stay equal to their sources (test/contract-sync.test.ts).
+src/protocol/contract/** -text
+src/channel/** -text

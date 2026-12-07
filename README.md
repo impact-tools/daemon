@@ -15,8 +15,8 @@ browser (impact-relay.com/code) ──WSS──▶ relay (Cloudflare Worker + Du
 
 - **One binary** (`bun build --compile`): Bun, Effect 4.1.7 and the engine. About 176 MiB on linux-x64, 155 MiB on
   darwin-arm64, 183 MiB on windows-x64 (≈ 47–60 MiB zstd).
-- **Engine**: opencode embedded as a library (`@opencode/sdk`, MIT), behind our own protocol (`src/protocol`:
-  `CodeEvent`, `CodeRpcs`), so it can be replaced.
+- **Engine**: opencode embedded as a library (`@opencode/sdk`, MIT), behind our own protocol (the `CodeEvent` /
+  `CodeRpcs` contract in `src/protocol/contract`), so it can be replaced.
 - **Only outbound connections**: inference and (next) the relay. Nothing listens on a port.
 - **The machine key** comes on stdin, lives in memory only, and is added by the daemon's fetch to inference requests
   only. See `AGENTS.md`.
@@ -28,7 +28,10 @@ Skeleton (phase 1 start). What works and is tested:
 - `impactd smoke`: the hardened engine boots (≈ 0.2–0.4 s) and runs a real agent turn (read + shell) against an
   Impact-shaped `/v1`, from source and from the compiled binary.
 - The egress guard and key injection (`src/egress.ts`), with unit tests.
-- The protocol sketch (`src/protocol`) from the phase-0 spike: 44 event variants, the RPC group, the opencode mapper.
+- The contract (`src/protocol/contract`) and the end-to-end channel (`src/channel`), copied from the impact-relay
+  monorepo, and the opencode mapper (`src/protocol/fromOpencode.ts`), tested on the spike's recorded traces.
+- Inference requests carry `user-agent: impactd/<version> opencode/<version> (<os>-<arch>)`; opencode's local model
+  discovery (LM Studio, Ollama, vLLM) is off.
 
 Not yet: the relay connector and pairing, the `CodeRpcs` server, terminals over the relay (in-process PTY attach),
 auto-update, signing and notarization, macOS and Windows runs (built, not executed), a call against production.
@@ -42,6 +45,7 @@ bun test                  # unit tests + one agent turn against a local mock /v1
 bun run build             # out/impactd-<os>-<arch> for this machine
 bun run build:all         # linux-x64, darwin-arm64, windows-x64
 bun run smoke:bin         # the agent turn from the compiled linux-x64 binary
+bun run contract:sync     # copy the contract and the channel from ../impact-relay (or $IMPACT_RELAY_DIR)
 
 # run it (clean environment; the key is the first line of stdin)
 env -i HOME="$HOME" PATH=/usr/bin:/bin ./out/impactd-linux-x64 serve --model <model-id> < keyfile
@@ -55,7 +59,10 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin ./out/impactd-linux-x64 serve --model <mo
 | `src/key.ts`                 | key from stdin; refuses a key in the environment                              |
 | `src/egress.ts`              | the injected fetch (allowlist + tagged key) and the `globalThis.fetch` guard  |
 | `src/engine.ts`              | the embedded opencode engine and its hardened config                          |
-| `src/protocol/`              | `CodeEvent`, `CodeRpcs` (shared with the monorepo), `fromOpencode` mapper     |
+| `src/protocol/contract/`     | `CodeEvent`, `CodeRpcs`, …: byte copy of the monorepo's contract (never edit) |
+| `src/protocol/fromOpencode.ts` | opencode events → `CodeEvent` envelopes (the daemon's own)                  |
+| `src/channel/`               | Noise NK channel + Effect RPC bridge: byte copy of `packages/code-channel`    |
+| `scripts/sync-contract.ts`   | `bun run contract:sync`: refreshes both copies                                |
 | `scripts/build.ts`           | single-file builds for three targets                                          |
 | `patches/`                   | patches opencode needs on its dependencies (from opencode's own repo)         |
 | `test/`                      | unit tests, the mock `/v1`, the end-to-end smoke test                         |

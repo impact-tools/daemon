@@ -1,0 +1,7 @@
+# Byte-for-byte copies from the impact-relay monorepo (`bun run contract:sync`), in the monorepo's style: a formatter
+# run here must leave them alone, or test/contract-sync.test.ts fails. The same list is in .oxfmtrc.json.
+src/protocol/contract/
+src/channel/
+test/fixtures/
+out/
+bun.lock

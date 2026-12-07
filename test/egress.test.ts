@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test"
-import { CALL_TAG_HEADER, type EgressRecord, makeEgress } from "../src/egress.ts"
+import { CALL_TAG_HEADER, type EgressRecord, makeEgress, userAgent } from "../src/egress.ts"
 
 const KEY = "isk_test_0123456789abcdef"
 const TAG = "tag-1234"
+const UA = userAgent("0.1.0", { name: "opencode", version: "2.4.3" }, "darwin", "arm64")
 
 /** A fake native fetch that records what would have left the process. */
 const capture = () => {
@@ -19,7 +20,7 @@ const setup = () => {
   const { sent, native } = capture()
   const records: Array<EgressRecord> = []
   const egress = makeEgress(
-    { inferenceBaseUrl: "https://api.example.test/v1", key: KEY, callTag: TAG, onRecord: (r) => records.push(r) },
+    { inferenceBaseUrl: "https://api.example.test/v1", key: KEY, callTag: TAG, userAgent: UA, onRecord: (r) => records.push(r) },
     native,
   )
   return { egress, sent, records }
@@ -37,6 +38,19 @@ describe("injected fetch", () => {
     expect(sent[0]!.headers.get("authorization")).toBe(`Bearer ${KEY}`)
     expect(sent[0]!.headers.has(CALL_TAG_HEADER)).toBe(false)
     expect(sent[0]!.redirect).toBe("manual")
+  })
+
+  test("a keyed request carries impactd's user-agent; an untagged one keeps its own", async () => {
+    expect(UA).toBe("impactd/0.1.0 opencode/2.4.3 (darwin-arm64)")
+    const { egress, sent } = setup()
+    await egress.injected("https://api.example.test/v1/chat/completions", {
+      method: "POST",
+      headers: { "user-agent": "opencode/unknown/0.0.1/impactd", [CALL_TAG_HEADER]: TAG },
+      body: "{}",
+    })
+    await egress.injected("https://api.example.test/v1/echo", { headers: { "user-agent": "agent-webfetch" } })
+    expect(sent[0]!.headers.get("user-agent")).toBe(UA)
+    expect(sent[1]!.headers.get("user-agent")).toBe("agent-webfetch")
   })
 
   test("an untagged request to the same origin (the agent's webfetch) goes out without any key", async () => {

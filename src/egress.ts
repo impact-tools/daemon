@@ -35,6 +35,8 @@ export interface EgressOptions {
   readonly key: string
   /** Random per process; see `callTag` in the engine's provider config. */
   readonly callTag: string
+  /** Sent as `user-agent` on keyed (inference) requests, so Impact attributes them to impactd: see {@link userAgent}. */
+  readonly userAgent?: string
   readonly onRecord?: (record: EgressRecord) => void
 }
 
@@ -65,6 +67,17 @@ const denied = () =>
     headers: { "content-type": "application/json" },
   })
 
+/**
+ * The inference User-Agent, `impactd/<version> <engine>/<version> (<os>-<arch>)`, e.g.
+ * `impactd/0.1.0 opencode/2.4.3 (darwin-arm64)`: Impact's client detection files these requests under Impact Code.
+ */
+export const userAgent = (
+  app: string,
+  engine: { readonly name: string; readonly version: string },
+  platform: string = process.platform,
+  arch: string = process.arch,
+) => `impactd/${app} ${engine.name}/${engine.version} (${platform}-${arch})`
+
 /** Builds the fetches; `nativeFetch` is the runtime's fetch captured before `global` is installed. */
 export const makeEgress = (options: EgressOptions, nativeFetch: typeof fetch = globalThis.fetch.bind(globalThis)): Egress => {
   const inferenceOrigin = new URL(options.inferenceBaseUrl).origin
@@ -82,6 +95,7 @@ export const makeEgress = (options: EgressOptions, nativeFetch: typeof fetch = g
     if (keyed) {
       headers.set("authorization", `Bearer ${key}`)
       headers.delete("x-api-key")
+      if (options.userAgent !== undefined) headers.set("user-agent", options.userAgent)
     } else {
       headers.delete("authorization")
       // Never let the key out under any other header, whatever put it there.

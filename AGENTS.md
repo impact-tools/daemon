@@ -46,14 +46,25 @@ It runs with the user's privileges, next to their code and credentials: treat ev
   injected fetch or the `globalThis.fetch` guard, before any socket opens.
 - The hardened engine config (`hardenedConfig` in `src/engine.ts`) is what keeps npm installs (pacote, which bypasses
   both fetches) closed: no plugins, no foreign providers, no project or `.claude` config, no web search, no model
-  catalogue fetch. Turning any of these on needs a review and a new deny-all run.
+  catalogue fetch, no local model discovery (LM Studio, Ollama and vLLM probes removed as plugins). Turning any of
+  these on needs a review and a new deny-all run.
+- Keyed inference requests carry `user-agent: impactd/<version> opencode/<version> (<os>-<arch>)` (`userAgent` in
+  `src/egress.ts`): Impact attributes them to Impact Code by it.
 - The daemon never listens on a TCP port. Clients reach it only through the relay (outbound WSS).
 
 ## Two releases at once: the `CodeRpcs` contract
 
-`src/protocol` (`CodeEvent`, `CodeRpcs`) is shared with the impact-relay monorepo (web app, relay ticketing). Daemons
-in the wild update slowly, so assume MANY daemon versions talk to one web release, and the web app of release N and
-N−1 talk to the same daemon.
+The contract (`CodeEvent`, `CodeRpcs`, `MachineHostRpcs`, capabilities) and the end-to-end channel live in the
+impact-relay monorepo (`packages/public-schemas/src/code`, `packages/code-channel/src`), their source of truth.
+`src/protocol/contract/` and `src/channel/` are byte-for-byte copies: never edit them here. Change the monorepo, then
+`bun run contract:sync` (from `$IMPACT_RELAY_DIR`, by default `../impact-relay`); `test/contract-sync.test.ts` compares
+them when the monorepo is next to this repository. Formatters skip them (`.oxfmtrc.json`, `.prettierignore`), git
+never converts their line endings (`.gitattributes`), and `tsconfig.json` keeps to the monorepo's strictness on them
+(no `exactOptionalPropertyTypes`). Only `src/protocol/fromOpencode.ts` is the daemon's own; a tool payload it emits
+(`Schema.Unknown` fields) must be a JSON value (`toJsonValue`), or the channel's codec refuses the event.
+
+Daemons in the wild update slowly, so assume MANY daemon versions talk to one web release, and the web app of release
+N and N−1 talk to the same daemon.
 
 - Readers before writers: a new `CodeEvent` variant, RPC, field or enum value ships first in a release whose decoders
   accept it (clients ignore unknown event tags), then in the writer.

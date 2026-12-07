@@ -1,6 +1,10 @@
 /**
- * Sketch of the Code-mode event protocol (impactd -> browser/TUI). Engine-neutral: nothing here names
- * opencode; `fromOpencode.ts` is the only place that knows its event names.
+ * The Code-mode event protocol (impactd -> browser/TUI). Engine-neutral: nothing here names
+ * opencode; the daemon's `fromOpencode.ts` is the only place that knows its event names.
+ *
+ * This directory is the contract's source of truth. impactd keeps a byte-for-byte copy
+ * (`src/protocol/contract/`, `bun run contract:sync` there), so these files import nothing but
+ * `effect` and each other.
  *
  * Ordering and replay
  * - Every session is its own ordered stream. `seq` is the engine's durable per-session sequence
@@ -12,16 +16,27 @@
  *   then one `Synced` carrying everything live that is still open (partial text, pending asks, status,
  *   usage), then the live tail. Live events are never replayed: whatever they built is either superseded
  *   by a durable `*Ended` event or carried in `Synced.open`.
+ *
+ * Two releases at once: daemons in the wild update slowly, so one web release reads events of many
+ * daemon versions. A new event variant, field or enum value ships first in a release whose decoders
+ * accept it, then in the daemon; fields only ever gain optional siblings, and no tag or field is
+ * renamed or removed. An event whose tag this release doesn't know decodes as {@link UnknownEvent}
+ * instead of failing the stream.
  */
-import { Schema } from "effect"
+import { Schema, SchemaTransformation } from "effect";
 
-export const SessionId = Schema.String.pipe(Schema.brand("Code.SessionId"))
-export const MessageId = Schema.String.pipe(Schema.brand("Code.MessageId"))
-export const CallId = Schema.String.pipe(Schema.brand("Code.CallId"))
-export const RequestId = Schema.String.pipe(Schema.brand("Code.RequestId"))
-export const FormId = Schema.String.pipe(Schema.brand("Code.FormId"))
+export const SessionId = Schema.String.pipe(Schema.brand("Code.SessionId"));
+export type SessionId = typeof SessionId.Type;
+export const MessageId = Schema.String.pipe(Schema.brand("Code.MessageId"));
+export type MessageId = typeof MessageId.Type;
+export const CallId = Schema.String.pipe(Schema.brand("Code.CallId"));
+export type CallId = typeof CallId.Type;
+export const RequestId = Schema.String.pipe(Schema.brand("Code.RequestId"));
+export type RequestId = typeof RequestId.Type;
+export const FormId = Schema.String.pipe(Schema.brand("Code.FormId"));
+export type FormId = typeof FormId.Type;
 
-export const Seq = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
+export const Seq = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 
 export const Tokens = Schema.Struct({
   input: Schema.Int,
@@ -29,32 +44,50 @@ export const Tokens = Schema.Struct({
   reasoning: Schema.Int,
   cacheRead: Schema.Int,
   cacheWrite: Schema.Int,
-})
+});
+export type Tokens = typeof Tokens.Type;
 
 export const Failure = Schema.Struct({
   /** engine error class: "aborted", "permission.rejected", "provider", ... */
   type: Schema.String,
   message: Schema.String,
-})
+});
+export type Failure = typeof Failure.Type;
 
-export const Delivery = Schema.Literals(["steer", "queue"])
+/** steer = before the agent's next model call; queue = after the current work. */
+export const Delivery = Schema.Literals(["steer", "queue"]);
+export type Delivery = typeof Delivery.Type;
+
 export const ToolContent = Schema.Array(
   Schema.Union([
     Schema.TaggedStruct("Text", { text: Schema.String }),
     Schema.TaggedStruct("Media", { mime: Schema.String, uri: Schema.String }),
   ]),
-)
+);
 
 export const FormField = Schema.Struct({
   key: Schema.String,
   title: Schema.String,
   description: Schema.optional(Schema.String),
   kind: Schema.Literals(["string", "number", "integer", "boolean", "multiselect"]),
-  options: Schema.optional(Schema.Array(Schema.Struct({ value: Schema.String, label: Schema.String, description: Schema.optional(Schema.String) }))),
+  options: Schema.optional(
+    Schema.Array(
+      Schema.Struct({ value: Schema.String, label: Schema.String, description: Schema.optional(Schema.String) }),
+    ),
+  ),
   custom: Schema.optional(Schema.Boolean),
-})
-export const FormAnswer = Schema.Record(Schema.String, Schema.Union([Schema.String, Schema.Number, Schema.Boolean, Schema.Array(Schema.String)]))
+});
 
+export const FormAnswer = Schema.Record(
+  Schema.String,
+  Schema.Union([Schema.String, Schema.Finite, Schema.Boolean, Schema.Array(Schema.String)]),
+);
+export type FormAnswer = typeof FormAnswer.Type;
+
+/**
+ * A tool or the engine asks to do something the session's permission mode doesn't allow by itself.
+ * A reply names the hash of what was shown (`askHash` in `Capabilities.ts`).
+ */
 export const PermissionAsk = Schema.Struct({
   requestId: RequestId,
   /** tool call that asked, when a tool asked */
@@ -64,7 +97,8 @@ export const PermissionAsk = Schema.Struct({
   resources: Schema.Array(Schema.String),
   /** what "always" would store; shown, never offered remotely (it widens a project-wide rule) */
   wouldSave: Schema.Array(Schema.String),
-})
+});
+export type PermissionAsk = typeof PermissionAsk.Type;
 
 export const FormAsk = Schema.Struct({
   formId: FormId,
@@ -73,7 +107,8 @@ export const FormAsk = Schema.Struct({
   title: Schema.String,
   kind: Schema.Literals(["question", "form"]),
   fields: Schema.Array(FormField),
-})
+});
+export type FormAsk = typeof FormAsk.Type;
 
 /** Parts still streaming when a client (re)joins: the text so far, rebuilt by the daemon from deltas. */
 export const OpenPart = Schema.TaggedUnion({
@@ -81,18 +116,25 @@ export const OpenPart = Schema.TaggedUnion({
   Reasoning: { messageId: MessageId, part: Schema.Int, text: Schema.String },
   ToolInput: { messageId: MessageId, callId: CallId, name: Schema.String, text: Schema.String },
   ToolRunning: { messageId: MessageId, callId: CallId, name: Schema.String, progress: Schema.optional(Schema.Unknown) },
-})
+});
+export type OpenPart = typeof OpenPart.Type;
 
 export const Status = Schema.TaggedUnion({
   Idle: {},
-  Busy: { since: Schema.Number },
-  Retrying: { attempt: Schema.Int, at: Schema.Number, message: Schema.String },
+  Busy: { since: Schema.Finite },
+  Retrying: { attempt: Schema.Int, at: Schema.Finite, message: Schema.String },
   WaitingForYou: { asks: Schema.Int },
-})
+});
+export type Status = typeof Status.Type;
 
 export const CodeEvent = Schema.TaggedUnion({
   // --- session lifecycle (durable)
-  SessionCreated: { title: Schema.String, directory: Schema.String, agent: Schema.optional(Schema.String), parentId: Schema.optional(SessionId) },
+  SessionCreated: {
+    title: Schema.String,
+    directory: Schema.String,
+    agent: Schema.optional(Schema.String),
+    parentId: Schema.optional(SessionId),
+  },
   SessionRenamed: { title: Schema.String },
   SessionArchived: { archived: Schema.Boolean },
   SessionDeleted: {},
@@ -102,7 +144,12 @@ export const CodeEvent = Schema.TaggedUnion({
   ModelSelected: { provider: Schema.String, model: Schema.String, variant: Schema.optional(Schema.String) },
 
   // --- user input (durable)
-  UserQueued: { messageId: MessageId, text: Schema.String, delivery: Delivery, files: Schema.optional(Schema.Array(Schema.String)) },
+  UserQueued: {
+    messageId: MessageId,
+    text: Schema.String,
+    delivery: Delivery,
+    files: Schema.optional(Schema.Array(Schema.String)),
+  },
   UserDelivered: { messageId: MessageId },
   UserCancelled: { messageId: MessageId },
   /** engine-written notices that read like user turns (restart resume, background results) */
@@ -117,9 +164,20 @@ export const CodeEvent = Schema.TaggedUnion({
     error: Schema.optional(Failure),
   },
   StepStarted: { messageId: MessageId, agent: Schema.String, provider: Schema.String, model: Schema.String },
-  StepEnded: { messageId: MessageId, finish: Schema.String, tokens: Tokens, cost: Schema.optional(Schema.Number), files: Schema.Array(Schema.String) },
-  StepFailed: { messageId: MessageId, error: Failure, tokens: Schema.optional(Tokens), cost: Schema.optional(Schema.Number) },
-  RetryScheduled: { attempt: Schema.Int, at: Schema.Number, message: Schema.String },
+  StepEnded: {
+    messageId: MessageId,
+    finish: Schema.String,
+    tokens: Tokens,
+    cost: Schema.optional(Schema.Finite),
+    files: Schema.Array(Schema.String),
+  },
+  StepFailed: {
+    messageId: MessageId,
+    error: Failure,
+    tokens: Schema.optional(Tokens),
+    cost: Schema.optional(Schema.Finite),
+  },
+  RetryScheduled: { attempt: Schema.Int, at: Schema.Finite, message: Schema.String },
 
   // --- assistant content
   TextStarted: { messageId: MessageId, part: Schema.Int },
@@ -135,20 +193,33 @@ export const CodeEvent = Schema.TaggedUnion({
   ToolStarted: { messageId: MessageId, callId: CallId, name: Schema.String },
   /** live; opencode 2.4.3 never emits it (gap) */
   ToolInputDelta: { messageId: MessageId, callId: CallId, delta: Schema.String },
+  /**
+   * `input`, like every `Schema.Unknown` of a tool event (`ToolProgress.metadata`, `ToolSucceeded.metadata`,
+   * `ToolRunning.progress`), is a JSON value: no `undefined` members. The daemon normalizes it (a JSON round
+   * trip) before it emits, or the channel's codec refuses the event.
+   */
   ToolCalled: { messageId: MessageId, callId: CallId, input: Schema.Unknown, providerExecuted: Schema.Boolean },
   /** live */
   ToolProgress: { messageId: MessageId, callId: CallId, metadata: Schema.Unknown },
-  ToolSucceeded: { messageId: MessageId, callId: CallId, content: ToolContent, metadata: Schema.optional(Schema.Unknown) },
+  ToolSucceeded: {
+    messageId: MessageId,
+    callId: CallId,
+    content: ToolContent,
+    metadata: Schema.optional(Schema.Unknown),
+  },
   ToolFailed: { messageId: MessageId, callId: CallId, error: Failure },
 
   // --- asks (live in opencode; snapshot on (re)join)
   PermissionAsked: { ask: PermissionAsk },
-  PermissionResolved: { requestId: RequestId, decision: Schema.Literals(["once", "always", "reject", "cancelled"]) },
+  PermissionResolved: {
+    requestId: RequestId,
+    decision: Schema.Literals(["once", "always", "reject", "cancelled"]),
+  },
   FormAsked: { ask: FormAsk },
   FormResolved: { formId: FormId, outcome: Schema.Literals(["answered", "dismissed"]) },
 
   // --- accounting and status (live)
-  Usage: { cost: Schema.Number, tokens: Tokens },
+  Usage: { cost: Schema.Finite, tokens: Tokens },
   StatusChanged: { status: Status },
 
   // --- compaction and revert (durable)
@@ -164,12 +235,49 @@ export const CodeEvent = Schema.TaggedUnion({
     permissions: Schema.Array(PermissionAsk),
     forms: Schema.Array(FormAsk),
     status: Status,
-    usage: Schema.NullOr(Schema.Struct({ cost: Schema.Number, tokens: Tokens })),
+    usage: Schema.NullOr(Schema.Struct({ cost: Schema.Finite, tokens: Tokens })),
   },
   /** the client's cursor is ahead of the daemon's store (store reset or another machine): drop state, rejoin from null */
   Reset: { head: Schema.NullOr(Seq) },
-})
-export type CodeEvent = typeof CodeEvent.Type
+});
+export type CodeEvent = typeof CodeEvent.Type;
+
+/** Every event tag this release knows. */
+export const CODE_EVENT_TAGS: ReadonlySet<string> = new Set(Object.keys(CodeEvent.cases));
+
+/**
+ * An event this release can't read: a tag a newer daemon added, or a known tag whose shape changed (a
+ * new member of a nested union or literal, from a daemon newer than this tab's bundle or after the web
+ * was rolled back). Its fields are kept as they came, undecoded. The web shows it as a removed-content
+ * notice and the stream goes on, so one unreadable event never ends a transcript. An event without a
+ * tag still fails.
+ */
+export const UnknownEvent = Schema.StructWithRest(Schema.Struct({ _tag: Schema.String }), [
+  Schema.Record(Schema.String, Schema.Unknown),
+]);
+export type UnknownEvent = typeof UnknownEvent.Type;
+
+const isCodeEvent = Schema.is(CodeEvent);
+
+/**
+ * Narrows an envelope's event to the variants this release reads: false for an {@link UnknownEvent}, a
+ * known tag with a shape this release can't read included.
+ */
+export const isKnownCodeEvent = (event: CodeEvent | UnknownEvent): event is CodeEvent =>
+  CODE_EVENT_TAGS.has(event._tag) && isCodeEvent(event);
+
+/**
+ * An envelope's event: a {@link CodeEvent}, or an {@link UnknownEvent} from a newer daemon. On the wire
+ * it is one JSON value in every serialization. The channel's binary codec writes a union by its
+ * layout, so an older reader would fail on a variant it lacks; as JSON, the reader decodes what it
+ * gets with its own union, and a new variant lands in `UnknownEvent`.
+ */
+export const EnvelopeEvent = Schema.Json.pipe(
+  Schema.decodeTo(
+    Schema.toCodecJson(Schema.Union([CodeEvent, UnknownEvent])),
+    SchemaTransformation.passthrough({ strict: false }),
+  ),
+);
 
 export const CodeEnvelope = Schema.Struct({
   sessionId: SessionId,
@@ -178,7 +286,8 @@ export const CodeEnvelope = Schema.Struct({
   /** 0 for durable events, n for the nth live event after `seq` */
   live: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   /** engine time, ms since epoch */
-  at: Schema.Number,
-  event: CodeEvent,
-})
-export type CodeEnvelope = typeof CodeEnvelope.Type
+  at: Schema.Finite,
+  /** a known event, or an {@link UnknownEvent} from a newer daemon (check with {@link isKnownCodeEvent}) */
+  event: EnvelopeEvent,
+});
+export type CodeEnvelope = typeof CodeEnvelope.Type;

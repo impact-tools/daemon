@@ -34,6 +34,9 @@ export class EngineStartFailed extends Schema.TaggedError<EngineStartFailed>()("
   message: Schema.String,
 }) {}
 
+/** opencode's built-in plugins that discover models on a local server (`createLocalProviderPlugin` in its core). */
+export const LOCAL_MODEL_DISCOVERY = ["opencode.provider.lmstudio", "opencode.provider.ollama", "opencode.provider.vllm"] as const
+
 /** opencode's native v2 config: one provider (Impact), nothing that installs, fetches or reads project config. */
 export const hardenedConfig = (options: Pick<EngineOptions, "inferenceBaseUrl" | "model" | "callTag">) => ({
   model: `${PROVIDER_ID}/${options.model}`,
@@ -43,7 +46,9 @@ export const hardenedConfig = (options: Pick<EngineOptions, "inferenceBaseUrl" |
   lsp: false,
   formatter: false,
   websearch: false,
-  plugins: [],
+  // "-<id>" removes a built-in plugin. These three poll a local model server (LM Studio on 127.0.0.1:1234, Ollama on
+  // :11434, vLLM's :8000/health) from boot on; the egress guard would refuse them, but they should not be tried.
+  plugins: LOCAL_MODEL_DISCOVERY.map((id) => `-${id}`),
   // The last matching policy wins: deny everything, then allow Impact.
   policies: [
     { action: "provider.use", resource: "*", effect: "deny" },

@@ -2,8 +2,11 @@
  * opencode 2.4.3 bus/log events -> CodeEvent envelopes, per session. The daemon runs one Mapper per
  * session it serves; the same Mapper also tracks what is still open (streaming parts, asks, status,
  * usage) so a joining client gets it in `Synced`.
+ *
+ * The events are those of the contract in `./contract/` (a byte copy of the monorepo's
+ * `packages/public-schemas/src/code`, `bun run contract:sync`); this mapper is the daemon's own.
  */
-import type { CodeEnvelope, CodeEvent } from "./CodeEvent.ts"
+import type { CodeEnvelope, CodeEvent } from "./contract/CodeEvent.ts"
 
 /** The shape both `GET /api/event` (bus) and `GET /api/experimental/session/:id/log` deliver. */
 export interface OcEvent {
@@ -11,6 +14,21 @@ export interface OcEvent {
   readonly created?: number
   readonly durable?: { readonly aggregateID: string; readonly seq: number }
   readonly data?: any
+}
+
+/**
+ * A tool payload as a JSON value, which is what the contract's `Schema.Unknown` tool fields carry (the channel's codec
+ * refuses anything else): opencode hands over in-memory objects, with `undefined` members, `Date`s, class instances.
+ * A JSON round trip drops the `undefined` members and applies `toJSON`; `undefined` itself becomes `null`, and a value
+ * JSON can't write (a `bigint`, a cycle) is sent as its string.
+ */
+export const toJsonValue = (value: unknown): unknown => {
+  try {
+    const text = JSON.stringify(value)
+    return text === undefined ? null : JSON.parse(text)
+  } catch {
+    return String(value)
+  }
 }
 
 const tokens = (t: any) => ({
@@ -112,11 +130,11 @@ export function translate(e: OcEvent, sessionId: string): CodeEvent | undefined 
     case "session.tool.input.delta":
       return { _tag: "ToolInputDelta", messageId: d.assistantMessageID, callId: d.id, delta: d.delta ?? d.text ?? "" }
     case "session.tool.called":
-      return { _tag: "ToolCalled", messageId: d.assistantMessageID, callId: d.id, input: d.input, providerExecuted: d.executed === true }
+      return { _tag: "ToolCalled", messageId: d.assistantMessageID, callId: d.id, input: toJsonValue(d.input), providerExecuted: d.executed === true }
     case "session.tool.progress":
-      return { _tag: "ToolProgress", messageId: d.assistantMessageID, callId: d.id, metadata: d.metadata }
+      return { _tag: "ToolProgress", messageId: d.assistantMessageID, callId: d.id, metadata: toJsonValue(d.metadata) }
     case "session.tool.success":
-      return { _tag: "ToolSucceeded", messageId: d.assistantMessageID, callId: d.id, content: content(d.content), ...(d.metadata !== undefined ? { metadata: d.metadata } : {}) } as any
+      return { _tag: "ToolSucceeded", messageId: d.assistantMessageID, callId: d.id, content: content(d.content), ...(d.metadata !== undefined ? { metadata: toJsonValue(d.metadata) } : {}) } as any
     case "session.tool.failed":
       return { _tag: "ToolFailed", messageId: d.assistantMessageID, callId: d.id, error: failure(d.error) }
     case "permission.asked":

@@ -8,7 +8,9 @@ import { afterAll, beforeAll, expect, test } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import type { EgressRecord } from "../src/egress.ts"
+import pkg from "../package.json" with { type: "json" }
+import { type EgressRecord, userAgent } from "../src/egress.ts"
+import { ENGINE } from "../src/engine.ts"
 import { startMockV1 } from "./mock-v1.ts"
 
 const KEY = `isk_smoke_${crypto.randomUUID().replaceAll("-", "")}`
@@ -70,11 +72,16 @@ test(
     expect(chats.length).toBeGreaterThanOrEqual(3)
     expect(chats.every((r) => r.authOk && r.stream === true && r.includeUsage === true)).toBe(true)
     expect(chats.every((r) => !r.headerNames.includes("x-impactd-call"))).toBe(true)
+    // Attributed to impactd (MVP §2.3): impactd/<version> opencode/<version> (<os>-<arch>).
+    expect(chats.every((r) => r.userAgent === userAgent(pkg.version, ENGINE))).toBe(true)
+    expect(chats[0]!.userAgent).toMatch(/^impactd\/\S+ opencode\/\S+ \([a-z0-9]+-[a-z0-9]+\)$/)
 
     // Nothing but the inference origin was let out; keyed requests went only there.
     const origin = new URL(mock.url).origin
     expect(report.egress.filter((r) => r.allowed).every((r) => r.origin === origin)).toBe(true)
     expect(report.egress.filter((r) => r.keyed).every((r) => r.origin === origin)).toBe(true)
+    // Local model discovery (LM Studio, Ollama, vLLM) is off in the config, not just refused by the guard.
+    expect(report.egress.filter((r) => /^http:\/\/127\.0\.0\.1:(1234|11434|8000)$/.test(r.origin))).toEqual([])
     console.log(
       JSON.stringify({
         bootMs: report.bootMs,

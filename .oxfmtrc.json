@@ -1,0 +1,5 @@
+{
+  "semi": false,
+  "printWidth": 120,
+  "ignorePatterns": ["src/protocol/contract/**", "src/channel/**", "test/fixtures/**", "out/**", "bun.lock"]
+}
