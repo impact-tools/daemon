@@ -1,8 +1,8 @@
 name: ci
 
 # Typecheck, unit tests and the agent turn against the mock /v1 (from source, then from the compiled binary), the
-# builds of all three targets, and one copy of effect in the tree. Runs on the self-hosted ARC scale set
-# impact-runners-daemon: GitHub-hosted runners are blocked for this private repository by billing.
+# builds of all three targets, and one copy of effect in the tree. Runs on GitHub-hosted runners: the repository is
+# public, and a public repository's pull requests (forks included) must never reach Impact's self-hosted runners.
 on:
   push:
     branches: [main]
@@ -19,7 +19,7 @@ permissions: {}
 jobs:
   check:
     name: typecheck, test, smoke, build
-    runs-on: impact-runners-daemon
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
