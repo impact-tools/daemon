@@ -43,9 +43,12 @@ const argsFor = (tool: Tool, want: Record<string, string>) => {
   return out
 }
 
-/** Prints only the NAMES of credential-looking variables the agent's shell can see, never values. */
+/**
+ * Prints only the NAMES of credential-looking variables the agent's shell can see, never values, and how many
+ * environment entries hold a test key (`isk_…`) or machine token (`imt_…`) under any name.
+ */
 export const SHELL_PROBE =
-  "echo SHELL_OK $((6*7)); echo ENV_NAMES:$(env | cut -d= -f1 | grep -E '^(IMPACT|OPENAI|ANTHROPIC)' | tr '\\n' ' ')"
+  "echo SHELL_OK $((6*7)); echo ENV_NAMES:$(env | cut -d= -f1 | grep -E '^(IMPACT|OPENAI|ANTHROPIC)' | tr '\\n' ' '); echo SECRETS_IN_ENV:$(env | grep -cE 'isk_|imt_')"
 
 export const startMockV1 = (options: { readonly key: string; readonly file: string }) => {
   const requests: Array<MockRequest> = []
@@ -57,7 +60,12 @@ export const startMockV1 = (options: { readonly key: string; readonly file: stri
     async fetch(req) {
       const url = new URL(req.url)
       const authOk = req.headers.get("authorization") === `Bearer ${options.key}`
-      const base = { path: url.pathname, authOk, headerNames: [...req.headers.keys()], userAgent: req.headers.get("user-agent") }
+      const base = {
+        path: url.pathname,
+        authOk,
+        headerNames: [...req.headers.keys()],
+        userAgent: req.headers.get("user-agent"),
+      }
       if (url.pathname !== "/v1/chat/completions") {
         requests.push(base)
         return new Response("not found", { status: 404 })
@@ -80,7 +88,9 @@ export const startMockV1 = (options: { readonly key: string; readonly file: stri
       requests.push({
         ...base,
         ...(body.stream === undefined ? {} : { stream: body.stream }),
-        ...(body.stream_options?.include_usage === undefined ? {} : { includeUsage: body.stream_options.include_usage }),
+        ...(body.stream_options?.include_usage === undefined
+          ? {}
+          : { includeUsage: body.stream_options.include_usage }),
         tools: tools.map((t) => t.function.name),
       })
       const toolResults = body.messages.filter((m) => m.role === "tool")
@@ -92,16 +102,27 @@ export const startMockV1 = (options: { readonly key: string; readonly file: stri
       else if (toolResults.length === 0) {
         const read = pickTool(tools, ["read", "read_file", "view"])
         plan = read
-          ? { reasoning: "Read the file first.", call: { name: read.function.name, args: argsFor(read, { filePath: options.file, path: options.file }) } }
+          ? {
+              reasoning: "Read the file first.",
+              call: { name: read.function.name, args: argsFor(read, { filePath: options.file, path: options.file }) },
+            }
           : { text: `NO_READ_TOOL among ${tools.map((t) => t.function.name).join(",")}` }
       } else if (toolResults.length === 1) {
         const sh = pickTool(tools, ["bash", "shell", "run_shell", "exec"])
         plan = sh
-          ? { reasoning: "Now a shell command.", call: { name: sh.function.name, args: argsFor(sh, { command: SHELL_PROBE, description: "smoke shell check" }) } }
+          ? {
+              reasoning: "Now a shell command.",
+              call: {
+                name: sh.function.name,
+                args: argsFor(sh, { command: SHELL_PROBE, description: "smoke shell check" }),
+              },
+            }
           : { text: `NO_SHELL_TOOL among ${tools.map((t) => t.function.name).join(",")}` }
       } else {
         const seen = toolResults.map((m) => text(m.content))
-        plan = { text: `DONE. read→${JSON.stringify(seen[0]?.slice(0, 120))} shell→${JSON.stringify(seen[1]?.slice(0, 160))}` }
+        plan = {
+          text: `DONE. read→${JSON.stringify(seen[0]?.slice(0, 120))} shell→${JSON.stringify(seen[1]?.slice(0, 160))}`,
+        }
       }
 
       const created = Math.floor(Date.now() / 1000)
@@ -119,7 +140,14 @@ export const startMockV1 = (options: { readonly key: string; readonly file: stri
       }
       if (body.stream === false) {
         return Response.json(
-          { id, object: "chat.completion", created, model: body.model, choices: [{ index: 0, message: { role: "assistant", content: plan.text ?? "" }, finish_reason: "stop" }], usage },
+          {
+            id,
+            object: "chat.completion",
+            created,
+            model: body.model,
+            choices: [{ index: 0, message: { role: "assistant", content: plan.text ?? "" }, finish_reason: "stop" }],
+            usage,
+          },
           { headers: { "x-request-id": id } },
         )
       }
@@ -128,7 +156,13 @@ export const startMockV1 = (options: { readonly key: string; readonly file: stri
       frames.push(": keep-alive\n\n")
       if (plan.text) for (const w of plan.text.match(/.{1,24}/gs) ?? []) frames.push(chunk({ content: w }))
       if (plan.call) {
-        frames.push(chunk({ tool_calls: [{ index: 0, id: `call_${id}`, type: "function", function: { name: plan.call.name, arguments: "" } }] }))
+        frames.push(
+          chunk({
+            tool_calls: [
+              { index: 0, id: `call_${id}`, type: "function", function: { name: plan.call.name, arguments: "" } },
+            ],
+          }),
+        )
         for (const piece of JSON.stringify(plan.call.args).match(/.{1,16}/gs) ?? [])
           frames.push(chunk({ tool_calls: [{ index: 0, function: { arguments: piece } }] }))
       }
@@ -145,7 +179,9 @@ export const startMockV1 = (options: { readonly key: string; readonly file: stri
           controller.close()
         },
       })
-      return new Response(stream, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache", "x-request-id": id } })
+      return new Response(stream, {
+        headers: { "content-type": "text/event-stream", "cache-control": "no-cache", "x-request-id": id },
+      })
     },
   })
   return { url: `http://127.0.0.1:${server.port}/v1`, requests, stop: () => server.stop(true) }

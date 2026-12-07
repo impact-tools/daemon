@@ -27,9 +27,17 @@ It runs with the user's privileges, next to their code and credentials: treat ev
 
 ## Secrets
 
-- The inference key arrives on **stdin** and lives in one closure (`src/egress.ts`). Never in `process.env`, argv,
-  the engine config, a file, a log line or an error message. `src/key.ts` refuses to start when a credential-looking
-  variable is in the environment.
+- `impactd run` fetches the machine's inference key from Impact with the machine token (`MachinesInferenceKey`) and
+  holds it in memory only, in a `KeyHolder` (`src/key.ts`) that only the injected fetch (`src/egress.ts`) reads; after
+  a 401 from `/v1` it asks again. `impactd smoke` alone takes a key on stdin. Never in `process.env`, argv, the
+  engine config, a file, a log line or an error message. `src/key.ts` refuses to start when an Impact credential
+  variable (`IMPACT_*`/`IMPACTD_*` …`KEY|TOKEN|SECRET`) is in the environment and warns about other vendors' keys.
+- `~/.impactd/machine.json` (`src/machine/Credentials.ts`) holds the machine token and the X25519 key pair: 0600 in a
+  0700 directory, written atomically, refused when others can read it, and never recreated silently when corrupted
+  (the daemon exits 78 and asks for `impact daemon login`, which sets the old file aside). Log and error messages
+  name the file, never its contents; values from it stay `Redacted`.
+- The daemon's own calls to the API (`src/machine/Api.ts`) use the runtime's fetch captured before the guard is
+  installed, restricted to the API origin, with redirects refused (a redirect could carry the machine token away).
   - Why not env: agent shells and PTYs inherit the daemon's environ, and Bun 1.4.4's `Bun.spawn` passes the
     ORIGINAL environ even after `delete process.env.X`.
 - The key is added only by the injected fetch, only to requests that carry this process's random call tag (set
@@ -50,7 +58,12 @@ It runs with the user's privileges, next to their code and credentials: treat ev
   these on needs a review and a new deny-all run.
 - Keyed inference requests carry `user-agent: impactd/<version> opencode/<version> (<os>-<arch>)` (`userAgent` in
   `src/egress.ts`): Impact attributes them to Impact Code by it.
-- The daemon never listens on a TCP port. Clients reach it only through the relay (outbound WSS).
+- The daemon never listens on a TCP port. Clients reach it only through the relay (outbound WSS, `src/relay/`); the
+  local control socket (`src/control.ts`: `status`, `stop`) is a 0600 Unix socket in the state directory (a named
+  pipe on Windows) and doubles as the single-instance lock.
+- Only the CONTROL socket's close codes speak for the machine (4401 → fresh host token, then `revoked`; 4409 →
+  `replaced`): on a data socket a code may come from the browser and ends that one connection only. Every browser
+  connection must pass the admission check (`src/relay/Admission.ts`) before anything is served on it.
 
 ## Two releases at once: the `CodeRpcs` contract
 
@@ -78,5 +91,9 @@ N and N−1 talk to the same daemon.
 
 - `bun run typecheck`, `bun test` (unit + one real agent turn against `test/mock-v1.ts`, a mock that streams exactly
   like Impact's `/v1`), `bun run smoke:bin` (the same turn from the compiled binary).
+- `test/mock-api.ts` fakes the API (device flow, `MachineHostRpcs` on effect's real `RpcServer`, host tokens and
+  admissions signed with a run key); `test/mock-relay.ts` fakes the relay. `test/relay-wrangler.test.ts` runs the
+  real relay (`packages/code-relay` of the monorepo next to this repository) in local `wrangler dev`, and skips
+  without it (CI) or with `IMPACTD_SKIP_WRANGLER=1`.
 - `bun run build:all` builds linux-x64, darwin-arm64 and windows-x64 (install with `bun install --os='*' --cpu='*'`).
 - Comments and docs are in English. Keep JSDoc on exported functions.

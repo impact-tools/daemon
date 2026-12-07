@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test"
+import { Redacted } from "effect"
 import { CALL_TAG_HEADER, type EgressRecord, makeEgress, userAgent } from "../src/egress.ts"
+import { renewableKey } from "../src/key.ts"
 
 const KEY = "isk_test_0123456789abcdef"
 const TAG = "tag-1234"
@@ -20,7 +22,13 @@ const setup = () => {
   const { sent, native } = capture()
   const records: Array<EgressRecord> = []
   const egress = makeEgress(
-    { inferenceBaseUrl: "https://api.example.test/v1", key: KEY, callTag: TAG, userAgent: UA, onRecord: (r) => records.push(r) },
+    {
+      inferenceBaseUrl: "https://api.example.test/v1",
+      key: KEY,
+      callTag: TAG,
+      userAgent: UA,
+      onRecord: (r) => records.push(r),
+    },
     native,
   )
   return { egress, sent, records }
@@ -67,7 +75,11 @@ describe("injected fetch", () => {
 
   test("other origins are refused with 403 and never reach the network", async () => {
     const { egress, sent, records } = setup()
-    for (const url of ["https://models.opencode.ai/api.json", "http://127.0.0.1:11434/api/tags", "https://api.example.test.evil/v1"]) {
+    for (const url of [
+      "https://models.opencode.ai/api.json",
+      "http://127.0.0.1:11434/api/tags",
+      "https://api.example.test.evil/v1",
+    ]) {
       const response = await egress.injected(url, { headers: { [CALL_TAG_HEADER]: TAG } })
       expect(response.status).toBe(403)
     }
@@ -89,5 +101,56 @@ describe("global fetch guard", () => {
     await egress.global("https://api.example.test/v1/models", { headers: { authorization: "Bearer x" } })
     expect(sent).toHaveLength(1)
     expect(sent[0]!.headers.has("authorization")).toBe(false)
+  })
+})
+
+describe("key renewal", () => {
+  test("a 401 on a keyed request fetches a new key once and sends the request again with it", async () => {
+    const sent: Array<{ auth: string | null; body: string }> = []
+    const native = (async (input: RequestInfo | URL) => {
+      const request = input as Request
+      const auth = request.headers.get("authorization")
+      sent.push({ auth, body: await request.text() })
+      return new Response("{}", { status: auth === "Bearer isk_new" ? 200 : 401 })
+    }) as typeof fetch
+    let fetches = 0
+    const holder = renewableKey(Redacted.make("isk_old"), async () => {
+      fetches += 1
+      return Redacted.make("isk_new")
+    })
+    const egress = makeEgress({ inferenceBaseUrl: "https://api.example.test/v1", key: holder, callTag: TAG }, native)
+    const response = await egress.injected("https://api.example.test/v1/chat/completions", {
+      method: "POST",
+      headers: { [CALL_TAG_HEADER]: TAG },
+      body: '{"model":"m"}',
+    })
+    expect(response.status).toBe(200)
+    expect(sent).toEqual([
+      { auth: "Bearer isk_old", body: '{"model":"m"}' },
+      { auth: "Bearer isk_new", body: '{"model":"m"}' },
+    ])
+    expect(fetches).toBe(1)
+  })
+
+  test("a key Impact will not renew leaves the 401 as it is, and renewals are rate limited", async () => {
+    let calls = 0
+    const native = (async () => {
+      calls += 1
+      return new Response("{}", { status: 401 })
+    }) as unknown as typeof fetch
+    let fetches = 0
+    const holder = renewableKey(Redacted.make("isk_old"), async () => {
+      fetches += 1
+      return undefined
+    })
+    const egress = makeEgress({ inferenceBaseUrl: "https://api.example.test/v1", key: holder, callTag: TAG }, native)
+    for (let i = 0; i < 3; i += 1) {
+      const response = await egress.injected("https://api.example.test/v1/models", {
+        headers: { [CALL_TAG_HEADER]: TAG },
+      })
+      expect(response.status).toBe(401)
+    }
+    expect(calls).toBe(3)
+    expect(fetches).toBe(1)
   })
 })
