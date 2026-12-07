@@ -1,12 +1,13 @@
 name: ci
 
 # Typecheck, unit tests and the agent turn against the mock /v1 (from source, then from the compiled binary), the
-# builds of all three targets, and one copy of effect in the tree. Runs on GitHub-hosted runners: the repository is
-# public, and a public repository's pull requests (forks included) must never reach Impact's self-hosted runners.
+# builds of all three targets, and one copy of effect in the tree. Runs on Impact's self-hosted ARC scale set
+# impact-runners-daemon (GitHub-hosted runners are blocked by the account's billing). The repository is public, so it
+# runs only on a push to main and by hand: never on a pull request, whose workflow a fork could rewrite to reach the
+# self-hosted runners (fork workflows also need a maintainer's approval: approval_policy all_external_contributors).
 on:
   push:
     branches: [main]
-  pull_request:
   workflow_dispatch:
 
 # Nothing here publishes, so a newer commit cancels the run of an older one.
@@ -19,7 +20,7 @@ permissions: {}
 jobs:
   check:
     name: typecheck, test, smoke, build
-    runs-on: ubuntu-latest
+    runs-on: impact-runners-daemon
     timeout-minutes: 20
     permissions:
       contents: read
