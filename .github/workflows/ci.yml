@@ -1,0 +1,57 @@
+name: ci
+
+# Typecheck, unit tests and the agent turn against the mock /v1 (from source, then from the compiled binary), the
+# builds of all three targets, and one copy of effect in the tree. Runs on the self-hosted ARC scale set
+# impact-runners-daemon: GitHub-hosted runners are blocked for this private repository by billing.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Nothing here publishes, so a newer commit cancels the run of an older one.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  check:
+    name: typecheck, test, smoke, build
+    runs-on: impact-runners-daemon
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The version is package.json's `packageManager` (bun@1.4.4): AGENTS.md's Bun quirks are of that release.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+      # Every platform's native packages: build:all embeds each target's libraries (scripts/build.ts).
+      - name: Install
+        run: bun install --frozen-lockfile --os='*' --cpu='*'
+      # AGENTS.md: overrides keep ONE effect in the tree (opencode's @effect/* included), the monorepo's version.
+      - name: One effect version
+        run: |
+          bun pm ls --all | tee "$RUNNER_TEMP/pm-ls.txt" | grep -E '(^| )effect@' || true
+          listed="$(grep -oE '(^| )effect@[^ ]+' "$RUNNER_TEMP/pm-ls.txt" | sed 's/^ //' | sort -u)"
+          installed="$(find . -path '*/node_modules/effect/package.json' -exec jq -r .version {} + | sort -u)"
+          wanted="$(jq -r .dependencies.effect package.json)"
+          echo "bun pm ls: ${listed:-none}; installed: ${installed:-none}; package.json: $wanted"
+          [ "$listed" = "effect@$wanted" ] && [ "$installed" = "$wanted" ] || { echo "::error::expected exactly one effect@$wanted"; exit 1; }
+      - name: Typecheck
+        run: bun run typecheck
+      - name: Test
+        run: bun run test
+      - name: Smoke (compiled binary)
+        run: bun run smoke:bin
+      - name: Build all targets
+        run: bun run build:all
