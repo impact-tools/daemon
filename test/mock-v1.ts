@@ -24,7 +24,37 @@ export interface MockRequest {
   readonly stream?: boolean
   readonly includeUsage?: boolean
   readonly tools?: ReadonlyArray<string>
+  /** The `model` a chat request named. */
+  readonly model?: string
 }
+
+/** A row of the mock's `GET /v1/models` (the fields impactd reads of Impact's OpenAI-shaped list). */
+export interface MockModelRow {
+  readonly id: string
+  readonly display_name?: string
+  readonly context_length?: number
+  readonly max_output_tokens?: number
+  readonly capabilities?: ReadonlyArray<string>
+}
+
+/** The mock's list by default: two models with tools, one without (an image model, never offered to the agent). */
+export const MOCK_MODELS: ReadonlyArray<MockModelRow> = [
+  {
+    id: "mock-coder",
+    display_name: "Mock Coder",
+    context_length: 400000,
+    max_output_tokens: 64000,
+    capabilities: ["tools", "reasoning"],
+  },
+  {
+    id: "mock-other",
+    display_name: "Mock Other",
+    context_length: 128000,
+    max_output_tokens: 16000,
+    capabilities: ["tools", "vision"],
+  },
+  { id: "mock-painter", display_name: "Mock Painter", context_length: 0, max_output_tokens: 0, capabilities: [] },
+]
 
 type Msg = { role: string; content?: unknown }
 type Tool = { type: "function"; function: { name: string; parameters?: { properties?: Record<string, unknown> } } }
@@ -58,8 +88,13 @@ const argsFor = (tool: Tool, want: Record<string, string>) => {
 export const SHELL_PROBE =
   "echo SHELL_OK $((6*7)); echo ENV_NAMES:$(env | cut -d= -f1 | grep -E '^(IMPACT|OPENAI|ANTHROPIC)' | tr '\\n' ' '); echo SECRETS_IN_ENV:$(env | grep -cE 'isk_|imt_')"
 
-export const startMockV1 = (options: { readonly key: string; readonly file: string }) => {
+export const startMockV1 = (options: {
+  readonly key: string
+  readonly file: string
+  readonly models?: ReadonlyArray<MockModelRow>
+}) => {
   const requests: Array<MockRequest> = []
+  const catalogue = { models: options.models ?? MOCK_MODELS }
   let seq = 0
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -73,6 +108,14 @@ export const startMockV1 = (options: { readonly key: string; readonly file: stri
         authOk,
         headerNames: [...req.headers.keys()],
         userAgent: req.headers.get("user-agent"),
+      }
+      if (url.pathname === "/v1/models" && req.method === "GET") {
+        requests.push(base)
+        if (!authOk) return Response.json({ error: { code: "invalid_api_key" } }, { status: 401 })
+        return Response.json({
+          object: "list",
+          data: catalogue.models.map((row) => ({ object: "model", created: 0, owned_by: "mock", ...row })),
+        })
       }
       if (url.pathname !== "/v1/chat/completions") {
         requests.push(base)
@@ -100,6 +143,7 @@ export const startMockV1 = (options: { readonly key: string; readonly file: stri
           ? {}
           : { includeUsage: body.stream_options.include_usage }),
         tools: tools.map((t) => t.function.name),
+        model: body.model,
       })
       const toolResults = body.messages.filter((m) => m.role === "tool")
       const lastUser = [...body.messages].reverse().find((m) => m.role === "user")
@@ -261,5 +305,13 @@ export const startMockV1 = (options: { readonly key: string; readonly file: stri
       })
     },
   })
-  return { url: `http://127.0.0.1:${server.port}/v1`, requests, stop: () => server.stop(true) }
+  return {
+    url: `http://127.0.0.1:${server.port}/v1`,
+    requests,
+    /** Replaces what `GET /v1/models` lists from now on. */
+    setModels: (models: ReadonlyArray<MockModelRow>) => {
+      catalogue.models = models
+    },
+    stop: () => server.stop(true),
+  }
 }

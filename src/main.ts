@@ -4,7 +4,9 @@
  *   impactd info                         versions
  *   impactd login [--token] [--api URL]  register this machine (device flow, or a join token read from the terminal)
  *   impactd logout                       stop the daemon and delete this machine's credentials (revoke it on the web)
- *   impactd run [--model ID]             the daemon: inference key in memory, engine, relay; until `stop`
+ *   impactd run [--model ID] [--keep-awake busy|always|off] [--log file|stderr]
+ *                                        the daemon: inference key in memory, engine, relay; until `stop`. It logs to
+ *                                        <data>/logs/impactd.log (rotated), not to stderr, unless `--log stderr`
  *   impactd status [--json]              what the running daemon reports, through its control socket
  *   impactd stop                         stops the running daemon
  *   impactd smoke --project DIR (--inference URL | --machine)
@@ -23,6 +25,8 @@ import pkg from "../package.json" with { type: "json" }
 import { sendControl } from "./control.ts"
 import { type EgressRecord, makeEgress, userAgent } from "./egress.ts"
 import { absolutePath, Engine, ENGINE } from "./engine.ts"
+import { KEEP_AWAKE_MODES } from "./keepawake.ts"
+import { fileLogger, openLogFile } from "./logs.ts"
 import { type KeyHolder, fixedKey, readKeyFromStdin, readSecretLine, refuseKeyInEnvironment } from "./key.ts"
 import { MachineApi } from "./machine/Api.ts"
 import { readMachine, removeMachine } from "./machine/Credentials.ts"
@@ -128,8 +132,32 @@ const logout = Command.make(
   }),
 ).pipe(Command.withDescription("Stop impactd and delete this machine's credentials"))
 
-const run = Command.make("run", { data, model: model.pipe(Flag.withDefault(DEFAULT_MODEL)) }, (flags) =>
-  exitOnLoginRequired(runDaemon({ dataDir: flags.data, model: flags.model })).pipe(Effect.provide(stderrLogger)),
+const run = Command.make(
+  "run",
+  {
+    data,
+    model: model.pipe(Flag.withDefault(DEFAULT_MODEL)),
+    keepAwake: Flag.Literals("keep-awake", KEEP_AWAKE_MODES).pipe(
+      Flag.withDefault("busy"),
+      Flag.withDescription("Keep the machine from sleeping: while a turn runs (busy), always, or never (off)"),
+    ),
+    log: Flag.Literals("log", ["file", "stderr"]).pipe(
+      Flag.withDefault("file"),
+      Flag.withDescription("Log to <data>/logs/impactd.log (rotated) or to stderr"),
+    ),
+  },
+  Effect.fn("run")(function* (flags) {
+    const daemon = (writeLog?: (line: string) => void) =>
+      exitOnLoginRequired(runDaemon({ dataDir: flags.data, model: flags.model, keepAwake: flags.keepAwake, writeLog }))
+    if (flags.log === "stderr") return yield* daemon().pipe(Effect.provide(stderrLogger))
+    // The log file only, never stderr as well: the CLI's launcher keeps stderr in impactd.console.log for what is
+    // printed when the daemon can't start (exit 78's message goes there through `Console.error`).
+    const file = yield* Effect.acquireRelease(
+      Effect.sync(() => openLogFile(flags.data)),
+      (file) => Effect.sync(() => file.close()),
+    )
+    return yield* daemon(file.write).pipe(Effect.provide(Logger.layer([fileLogger(file)])))
+  }, Effect.scoped),
 ).pipe(Command.withDescription("Run the daemon until `impactd stop`"))
 
 /** Polls the control socket until the daemon is gone (at most 30 s). */

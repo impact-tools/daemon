@@ -4,12 +4,16 @@
  * browser connection, answers `status` on its control
  * socket, refuses a second instance, turns `revoked` (and stays up) when Impact revokes the machine, and stops on
  * `stop`. The key and the machine token never show in its environment, its output or its files (but `machine.json`
- * for the token). A corrupted `machine.json` stops it with exit code 78 and is left as it was.
+ * for the token). It reads Impact's models (a session may use any with tools), holds the machine awake only while a
+ * turn runs (`systemd-inhibit --list` on Linux), and logs to `logs/impactd.log`, not to stderr. A corrupted
+ * `machine.json` stops it with exit code 78 and is left as it was.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { Effect } from "effect"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
+import { logPath } from "../src/logs.ts"
 import { MVP_CAPABILITIES } from "../src/protocol/contract/Capabilities.ts"
 import { codeThroughRelay, succeeded } from "./browser.ts"
 import { type MockApi, startMockApi } from "./mock-api.ts"
@@ -60,6 +64,12 @@ const until = async (what: string, check: () => Promise<boolean>, ms = 20_000) =
     await Bun.sleep(200)
   }
 }
+/** `systemd-inhibit --list` where logind answers (Linux), else `undefined`. */
+const inhibitList = () => {
+  if (process.platform !== "linux" || Bun.which("systemd-inhibit") === null) return undefined
+  const result = Bun.spawnSync(["systemd-inhibit", "--list", "--no-pager"], { stdout: "pipe", stderr: "pipe" })
+  return result.exitCode === 0 ? result.stdout.toString() : undefined
+}
 const filesContaining = (dir: string, needle: string) =>
   readdirSync(dir, { recursive: true, withFileTypes: true })
     .filter((entry) => entry.isFile())
@@ -97,6 +107,29 @@ describe("impactd run", () => {
       )
       expect(succeeded(info)?.capabilities).toEqual([...MVP_CAPABILITIES])
 
+      // Impact's models with tools are offered (not the image model), and keep-awake holds only during a turn.
+      expect(report.models).toBe(2)
+      expect(report.keepAwake).toEqual({ mode: "busy", held: false })
+      const project = path.join(home, "project")
+      mkdirSync(project, { recursive: true })
+      const chatsBefore = v1.requests.filter((request) => request.path === "/v1/chat/completions").length
+      const prompted = await codeThroughRelay(
+        { relayUrl: relay.url, machineId: machine.machineId, daemonPublicKey: machine.publicKey, ...tickets },
+        (client) =>
+          Effect.gen(function* () {
+            const session = yield* client.SessionsCreate({ directory: project, model: "mock-other" })
+            return yield* client.SessionPrompt({ sessionId: session.id, clientMessageId: "run-long", text: "[S-long]" })
+          }),
+      )
+      expect(succeeded(prompted)).toBeDefined()
+      await until("held", async () => (await status(home)).keepAwake.held === true, 10_000)
+      if (inhibitList() !== undefined) expect(inhibitList()).toMatch(/^impactd\s/m)
+      await until("released", async () => (await status(home)).keepAwake.held === false, 30_000)
+      if (inhibitList() !== undefined) expect(inhibitList()).not.toMatch(/^impactd\s/m)
+      const chats = v1.requests.filter((request) => request.path === "/v1/chat/completions").slice(chatsBefore)
+      expect(chats.length).toBeGreaterThan(0)
+      expect(chats.every((request) => request.model === "mock-other")).toBe(true)
+
       const second = await output(impactd(home, ["run", "--model", "mock-coder"]))
       expect(second.code).not.toBe(0)
       expect(second.stdout + second.stderr).toContain("AlreadyRunning")
@@ -126,7 +159,14 @@ describe("impactd run", () => {
       expect(stdout).not.toContain(secret)
       expect(stderr).not.toContain(secret)
     }
-    expect(stderr).toContain("revoked")
+    // The log file has it all; stderr (the launcher's console log) stays empty of log lines.
+    const log = readFileSync(logPath(data), "utf8")
+    expect(log).toContain("impactd is up")
+    expect(log).toContain("revoked")
+    expect(log).not.toContain(KEY)
+    expect(log).not.toContain(token)
+    expect(stderr).not.toContain("impactd is up")
+    expect(stderr).not.toContain("revoked")
     expect(existsSync(path.join(data, "run.lock"))).toBe(false)
     expect(existsSync(path.join(data, "impactd.sock"))).toBe(false)
     expect((await status(home)).state).toBe("stopped")

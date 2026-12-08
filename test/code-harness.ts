@@ -8,6 +8,7 @@ import pkg from "../package.json" with { type: "json" }
 import { makeEgress, userAgent } from "../src/egress.ts"
 import { ENGINE, Engine, type CodeEngineShape } from "../src/engine.ts"
 import type { CodeEnvelope } from "../src/protocol/contract/CodeEvent.ts"
+import { makeModelCatalog, type ModelCatalog } from "../src/models.ts"
 import { type CodeServer, makeCodeServer } from "../src/server/CodeServer.ts"
 import type { CodeClient } from "./code-client.ts"
 
@@ -16,6 +17,8 @@ export const MODEL = "mock-coder"
 export interface Booted {
   readonly engine: CodeEngineShape
   readonly server: CodeServer
+  /** Impact's model catalogue, read before the engine booted, when `boot` was asked for it. */
+  readonly catalog: ModelCatalog | undefined
   /** Stops the engine as `impactd stop` does (a graceful shutdown). */
   readonly close: () => Promise<void>
 }
@@ -25,6 +28,8 @@ export const boot = async (options: {
   readonly roots: ReadonlyArray<string>
   readonly inferenceBaseUrl: string
   readonly key: string
+  /** Reads the mock's `/v1/models` first and offers its models with tools, as `impactd run` does. */
+  readonly catalog?: boolean
 }): Promise<Booted> => {
   const scope = Effect.runSync(Scope.make())
   const callTag = crypto.randomUUID()
@@ -34,7 +39,11 @@ export const boot = async (options: {
     callTag,
     userAgent: userAgent(pkg.version, ENGINE),
   })
+  const catalog = options.catalog
+    ? makeModelCatalog({ baseUrl: options.inferenceBaseUrl, fetch: egress.injected, callTag })
+    : undefined
   const program = Effect.gen(function* () {
+    if (catalog !== undefined) yield* catalog.refresh
     const context = yield* Layer.build(
       Engine.layer({
         appVersion: pkg.version,
@@ -43,6 +52,7 @@ export const boot = async (options: {
         callTag,
         dataDir: options.dataDir,
         egress,
+        catalog,
       }),
     )
     const engine = Context.get(context, Engine)
@@ -55,7 +65,7 @@ export const boot = async (options: {
     return { engine, server }
   })
   const { engine, server } = await Effect.runPromise(program.pipe(Scope.provide(scope)))
-  return { engine, server, close: () => Effect.runPromise(Scope.close(scope, Exit.void)) }
+  return { engine, server, catalog, close: () => Effect.runPromise(Scope.close(scope, Exit.void)) }
 }
 
 /** Polls `check` until it holds. */

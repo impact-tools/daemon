@@ -1,6 +1,17 @@
+impactd, the Impact Code daemon. Proprietary. © Impact.
+
 impactd embeds opencode (https://github.com/anomalyco/opencode), MIT License, Copyright (c) 2025 opencode.
 The files in patches/ are taken from the opencode repository under the same license.
 
 src/channel/ is a copy of Impact's code-channel package, which contains code derived from Impact Desktop, a fork of
 Paseo (https://github.com/getpaseo/paseo), Copyright (c) 2025-present Mohamed Boudra, Apache License 2.0. Its notice
 and the license text are in src/channel/NOTICE and src/channel/LICENSE-APACHE-2.0.
+
+The released binaries (impactd-<os>-<arch>) are built with `bun build --compile` and contain:
+- the Bun runtime (https://bun.sh), MIT License, Copyright (c) Oven, with the third-party components it lists at
+  https://bun.sh/docs/project/licensing (among them WebKit's JavaScriptCore, LGPL-2.1, and its own build of it at
+  https://github.com/oven-sh/WebKit);
+- Effect (https://github.com/Effect-TS/effect), MIT License, Copyright (c) 2023-present Effectful Technologies Inc.;
+- the noble cryptography libraries (https://paulmillr.com/noble/), MIT License, Copyright (c) Paul Miller;
+- opencode's dependencies as its packages declare them, among them @parcel/watcher (MIT), fff (MIT) and bun-pty (MIT),
+  each with the native library for the binary's platform.

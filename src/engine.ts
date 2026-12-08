@@ -23,12 +23,14 @@ import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionStore } from "@opencode/core/session/store"
 import type { AbsolutePath } from "@opencode/schema/schema"
+import type { Plugin } from "@opencode/plugin/effect"
 import { OpenCode } from "@opencode/sdk/effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
-import { Context, DateTime, Effect, Layer, Predicate, Schema, Stream } from "effect"
+import { Context, DateTime, Effect, Layer, Predicate, References, Schema, Stream } from "effect"
 import { mkdirSync } from "node:fs"
 import path from "node:path"
 import { CALL_TAG_HEADER, type Egress } from "./egress.ts"
+import type { CatalogModel, ModelCatalog } from "./models.ts"
 import type { CodeEnvelope, FormAnswer, FormAsk, PermissionAsk, Status, Tokens } from "./protocol/contract/CodeEvent.ts"
 import {
   AskGone,
@@ -52,7 +54,16 @@ export interface EngineOptions {
   /** impactd's own state directory (never opencode's `~/.local/share/opencode`). The agent may never touch it. */
   readonly dataDir: string
   readonly egress: Egress
+  /**
+   * Impact's models with tools (`models.ts`): the provider offers every one of them, so a client may name any. Without
+   * it (`smoke`, tests) only `model` is configured.
+   */
+  readonly catalog?: ModelCatalog | undefined
+  /** Where the engine's own log lines go (one JSON line each): the daemon's log file under `run`, else stderr. */
+  readonly writeLog?: ((line: string) => void) | undefined
 }
+
+const writeStderr = (line: string) => console.error(line)
 
 /** opencode brands locations; a resolved path is one. */
 export const absolutePath = (directory: string) => path.resolve(directory) as AbsolutePath
@@ -143,7 +154,11 @@ export const impactRules = (
 
 /** opencode's native v2 config: one provider (Impact), nothing that installs, fetches or reads project config. */
 export const hardenedConfig = (
-  options: Pick<EngineOptions, "inferenceBaseUrl" | "model" | "callTag"> & { readonly dataDir?: string },
+  options: Pick<EngineOptions, "inferenceBaseUrl" | "model" | "callTag"> & {
+    readonly dataDir?: string
+    /** The catalogue's entry for `model`, when it has one: its name and limits instead of the defaults. */
+    readonly listed?: CatalogModel | undefined
+  },
 ) => ({
   model: `${PROVIDER_ID}/${options.model}`,
   share: "disabled",
@@ -175,15 +190,53 @@ export const hardenedConfig = (
         apiKey: "impactd-injects-the-key",
         headers: { [CALL_TAG_HEADER]: options.callTag },
       },
+      // The model the engine starts with. The catalogue's other models come from `catalogPlugin`.
       models: {
         [options.model]: {
-          name: options.model,
-          capabilities: { tools: true, input: ["text"], output: ["text"] },
-          limit: { context: 200000, output: 32000 },
+          name: options.listed?.name ?? options.model,
+          capabilities: {
+            tools: true,
+            input: options.listed?.vision === true ? ["text", "image"] : ["text"],
+            output: ["text"],
+          },
+          limit: {
+            context: options.listed?.contextTokens ?? 200000,
+            output: options.listed?.outputTokens ?? 32000,
+          },
         },
       },
     },
   },
+})
+
+// --- the model catalogue
+
+/**
+ * An embedder plugin (opencode's SDK plugins, which `plugin.use` policies do not govern) that adds every model of
+ * Impact's catalogue to the Impact provider, and reloads the instance's models whenever the catalogue changes. Models
+ * a newer list dropped disappear on that reload: opencode rebuilds the models from the transforms each time.
+ */
+export const catalogPlugin = (catalog: ModelCatalog): Plugin.Plugin => ({
+  id: "impactd.models",
+  effect: (ctx) =>
+    Effect.gen(function* () {
+      yield* ctx.model.transform((models) => {
+        for (const model of catalog.current()) {
+          models.update(PROVIDER_ID, model.id, (info) => {
+            info.name = model.name
+            info.capabilities = {
+              ...info.capabilities,
+              tools: true,
+              input: model.vision ? ["text", "image"] : ["text"],
+              output: ["text"],
+            }
+            info.limit = { ...info.limit, context: model.contextTokens, output: model.outputTokens }
+          })
+        }
+      })
+      // Run from the catalogue's fiber, with the daemon's logger: opencode's info lines about the reload stay out.
+      yield* catalog.subscribe(ctx.model.reload().pipe(Effect.provideService(References.MinimumLogLevel, "Warn")))
+    }),
 })
 
 // --- restart: interrupted turns end, they are never resumed by themselves
@@ -387,8 +440,14 @@ const toSession = (info: any): EngineSession => {
 const fileUri = (file: string) => new URL(`file://${slashes(path.resolve(file))}`).href
 
 /** The engine-neutral face of opencode, over an embedded instance. */
-export const makeCodeEngine = (oc: OpenCode.Interface, options: Pick<EngineOptions, "dataDir">): CodeEngineShape => {
+export const makeCodeEngine = (
+  oc: OpenCode.Interface,
+  options: Pick<EngineOptions, "dataDir" | "catalog">,
+): CodeEngineShape => {
   const client = oc as any
+  /** A model a client names: when the catalogue does not have it, it is read again first (rate-limited). */
+  const ensureModel = (model: string | undefined) =>
+    model === undefined || options.catalog === undefined ? Effect.void : options.catalog.ensure(model)
   const sessionId = (id: string) => id as any
   const getInfo = (id: string) =>
     (oc.sessions.get({ sessionID: sessionId(id) }) as Effect.Effect<any, unknown>).pipe(
@@ -457,6 +516,7 @@ export const makeCodeEngine = (oc: OpenCode.Interface, options: Pick<EngineOptio
     },
     createSession: (input) =>
       Effect.gen(function* () {
+        yield* ensureModel(input.model)
         const directory = absolutePath(input.directory)
         const info = yield* (
           oc.sessions.create({
@@ -499,6 +559,7 @@ export const makeCodeEngine = (oc: OpenCode.Interface, options: Pick<EngineOptio
     prompt: (input) =>
       Effect.gen(function* () {
         yield* getInfo(input.sessionId)
+        yield* ensureModel(input.model)
         if (input.model !== undefined) {
           yield* (
             client.sessions.switchModel({
@@ -628,17 +689,27 @@ export class Engine extends Context.Service<Engine, CodeEngineShape>()("impactd/
             events: { persist: true },
             models: { fetch: false },
             fetch: options.egress.injected,
+            ...(options.catalog === undefined ? {} : { plugins: [catalogPlugin(options.catalog)] }),
             config: {
-              content: JSON.stringify(hardenedConfig(options)),
+              content: JSON.stringify(
+                hardenedConfig({
+                  ...options,
+                  listed: options.catalog?.current().find((model) => model.id === options.model),
+                }),
+              ),
               project: false,
               claude: false,
               directory: path.join(options.dataDir, "config"),
             },
             instructions: { claude: false },
-            // Warnings and errors only, to stderr; opencode's own log never sees the key (spike, [V]).
+            // Warnings and errors only, to the daemon's log (stderr by default); opencode's own log never sees the key
+            // (spike, [V]).
             log: {
               level: "warn",
-              emit: (entry) => console.error(JSON.stringify({ level: entry.level, message: entry.message })),
+              emit: (entry) =>
+                (options.writeLog ?? writeStderr)(
+                  JSON.stringify({ level: entry.level, message: entry.message, source: "engine" }),
+                ),
             },
           },
           // The embed hook is opencode's only way to replace a service of the host; `stopInterruptedTurns` says why.

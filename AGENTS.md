@@ -65,8 +65,12 @@ It runs with the user's privileges, next to their code and credentials: treat ev
   injected fetch or the `globalThis.fetch` guard, before any socket opens.
 - The hardened engine config (`hardenedConfig` in `src/engine.ts`) is what keeps npm installs (pacote, which bypasses
   both fetches) closed: no plugins, no foreign providers, no project or `.claude` config, no web search, no model
-  catalogue fetch, no local model discovery (LM Studio, Ollama and vLLM probes removed as plugins). Turning any of
-  these on needs a review and a new deny-all run.
+  catalogue fetch (models.dev), no local model discovery (LM Studio, Ollama and vLLM probes removed as plugins).
+  Turning any of these on needs a review and a new deny-all run.
+- The models the agent may use are Impact's own list (`src/models.ts`): the daemon reads `GET /v1/models` through the
+  injected fetch with the call tag (keyed like inference, never `globalThis.fetch`), keeps the models with tools, and
+  `catalogPlugin` (an SDK plugin, the only one) adds them to the Impact provider. It reads at start, every 6 h and on
+  an unknown model; it is no model call, so it is the one `/v1` request made without the user.
 - Keyed inference requests carry `user-agent: impactd/<version> opencode/<version> (<os>-<arch>)` (`userAgent` in
   `src/egress.ts`): Impact attributes them to Impact Code by it.
 - The daemon never listens on a TCP port. Clients reach it only through the relay (outbound WSS, `src/relay/`); the
@@ -111,5 +115,18 @@ N and N−1 talk to the same daemon.
   and a SIGKILLed `test/engine-host.ts`). With `IMPACTD_RECORD_FIXTURES=1` it rewrites
   `test/fixtures/envelopes-<version>.ndjson`, the envelopes the web's thread tests decode (copy it to the monorepo's
   `packages/public-schemas/test/fixtures/code/`; a recorded version is never deleted there).
-- `bun run build:all` builds linux-x64, darwin-arm64 and windows-x64 (install with `bun install --os='*' --cpu='*'`).
+- `bun run build:all` builds the five release targets (linux-x64, linux-arm64, darwin-x64, darwin-arm64, windows-x64;
+  install with `bun install --os='*' --cpu='*'`) and `out/SHA256SUMS`. Asset names are what the CLI downloads
+  (`impactd-<linux|darwin|windows>-<x64|arm64>[.exe]`, `daemonAsset` in impact-tools/cli): never rename one.
+- Releases: `release.yml`, on the push of tag `v<package.json version>` (README, "Releases"). A published release is
+  never changed (the CLI pins its hashes): a fix is a new version. Neither workflow ever runs on a pull request.
+
+## Logs and keep-awake
+
+- `impactd run` logs JSON lines to `~/.impactd/logs/impactd.log` only (`src/logs.ts`, rotated by size), never also
+  to stderr: the CLI's launcher keeps stderr as `impactd.console.log` for what the daemon prints when it cannot
+  start (`Console.error`, exit 78). The engine's own warnings go to the same file (`writeLog`). A log line names
+  tags, ids and messages, never a key, a token or a file's contents.
+- Keep-awake (`src/keepawake.ts`) holds the machine only while a turn runs, by default: `caffeinate -w <pid>` and
+  `systemd-inhibit` around a shell watching the daemon's pid both end with the daemon, so a crash leaves no lock.
 - Comments and docs are in English. Keep JSDoc on exported functions.

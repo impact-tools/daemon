@@ -1,6 +1,6 @@
 {
   "name": "impactd",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "private": true,
   "description": "Impact Code daemon: runs a coding agent on the user's own machine and serves it to impact-relay.com",
   "type": "module",
@@ -28,6 +28,7 @@
     "@noble/curves": "2.4.0",
     "@noble/hashes": "2.4.0",
     "@opencode/core": "2.4.3",
+    "@opencode/plugin": "2.4.3",
     "@opencode/schema": "2.4.3",
     "@opencode/sdk": "2.4.3",
     "@opencode/util": "2.4.3",
@@ -35,8 +36,12 @@
   },
   "devDependencies": {
     "@ff-labs/fff-bin-darwin-arm64": "0.10.5",
+    "@ff-labs/fff-bin-darwin-x64": "0.10.5",
+    "@ff-labs/fff-bin-linux-arm64-gnu": "0.10.5",
     "@ff-labs/fff-bin-win32-x64": "0.10.5",
     "@parcel/watcher-darwin-arm64": "2.5.1",
+    "@parcel/watcher-darwin-x64": "2.5.1",
+    "@parcel/watcher-linux-arm64-glibc": "2.5.1",
     "@parcel/watcher-win32-x64": "2.5.1",
     "@types/bun": "1.4.5",
     "typescript": "7.0.2"

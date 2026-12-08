@@ -1,0 +1,91 @@
+name: release
+
+# Publishes impactd v<version>: the five binaries (impactd-<linux|darwin|windows>-<x64|arm64>[.exe]) and SHA256SUMS as
+# the assets of this public repository's GitHub Release for tag v<version>. The Impact CLI downloads them from
+# https://github.com/impact-tools/daemon/releases/download/v<version>/<asset> and checks each against the SHA-256 it
+# pins in its own source (`bun run daemon:pin <version>` in impact-tools/cli reads this release's SHA256SUMS), so a
+# published release is never changed: a run refuses a tag that already has one, and a fix ships as a new version.
+#
+# Runs on Impact's self-hosted ARC scale set impact-runners-daemon (GitHub-hosted runners are blocked by the account's
+# billing), on the push of a version tag or by hand for an existing tag: never on a pull request (see ci.yml).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The existing tag to release, v<package.json version>"
+        required: true
+        type: string
+
+# One release per tag at a time, never cancelled half way through its uploads.
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  release:
+    name: build and publish
+    runs-on: impact-runners-daemon
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      # The version is package.json's `packageManager` (bun@1.4.4): AGENTS.md's Bun quirks are of that release.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - name: Tag names package.json's version
+        run: |
+          version="$(jq -r .version package.json)"
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::$TAG is not v<semver>"; exit 1; }
+          [ "$TAG" = "v$version" ] || { echo "::error::tag $TAG but package.json says $version"; exit 1; }
+      # No dependency cache: a release installs from the lockfile alone. Every platform's native packages, because
+      # build:all embeds each target's libraries (scripts/build.ts).
+      - name: Install
+        run: bun install --frozen-lockfile --os='*' --cpu='*'
+      - name: Typecheck
+        run: bun run typecheck
+      - name: Test
+        run: bun run test
+      - name: Smoke (compiled binary)
+        run: bun run smoke:bin
+      - name: Build all targets
+        run: bun run build:all
+      - name: Check the assets
+        working-directory: out
+        run: |
+          sha256sum --check --strict SHA256SUMS
+          [ "$(wc -l < SHA256SUMS)" -eq 5 ] || { echo "::error::SHA256SUMS must list exactly five binaries"; exit 1; }
+          ./impactd-linux-x64 info
+      # The REST API with curl (no gh on the runner image): a draft first, the assets, then published, so the release
+      # never shows without all of them.
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="https://api.github.com/repos/${GITHUB_REPOSITORY}"
+          auth=(-H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28")
+          status="$(curl -sS -o /dev/null -w '%{http_code}' "${auth[@]}" "$api/releases/tags/$TAG")"
+          [ "$status" = "404" ] || { echo "::error::$TAG already has a release (HTTP $status): ship a new version instead"; exit 1; }
+          version="${TAG#v}"
+          notes="$(printf 'impactd %s, the Impact Code daemon.\n\nInstall it with the Impact CLI: `impact daemon install` (the CLI pins this version and checks each file against its SHA-256).\n\n```\n%s\n```\n' "$version" "$(cat out/SHA256SUMS)")"
+          body="$(jq -n --arg tag "$TAG" --arg name "impactd $version" --arg notes "$notes" \
+            '{tag_name: $tag, name: $name, body: $notes, draft: true, prerelease: ($tag | test("-"))}')"
+          id="$(curl -fsS "${auth[@]}" -X POST "$api/releases" -d "$body" | jq -r .id)"
+          for file in out/impactd-* out/SHA256SUMS; do
+            name="$(basename "$file")"
+            echo "uploading $name"
+            curl -fsS "${auth[@]}" -H "Content-Type: application/octet-stream" --data-binary "@$file" \
+              "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/$id/assets?name=$name" > /dev/null
+          done
+          curl -fsS "${auth[@]}" -X PATCH "$api/releases/$id" -d '{"draft": false}' | jq -r .html_url

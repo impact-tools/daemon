@@ -13,12 +13,14 @@
  * Impact and stays up as `revoked` in `status`, so `impact daemon status` can say why; `impact daemon login` registers
  * it again. Network trouble at start is waited out with backoff.
  */
-import { Context, Deferred, Duration, Effect, Layer, Redacted, Result, type Scope, SemVer } from "effect"
+import { Context, Deferred, Duration, Effect, Layer, Redacted, Result, Schedule, type Scope, SemVer } from "effect"
 import { homedir } from "node:os"
 import pkg from "../package.json" with { type: "json" }
 import { serveControl } from "./control.ts"
 import { type EgressRecord, makeEgress, userAgent } from "./egress.ts"
 import { Engine, ENGINE } from "./engine.ts"
+import { type KeepAwakeMode, makeKeepAwake, platformInhibitor } from "./keepawake.ts"
+import { makeModelCatalog, REFRESH_EVERY } from "./models.ts"
 import { MVP_CAPABILITIES } from "./protocol/contract/Capabilities.ts"
 import { makeCodeServer } from "./server/CodeServer.ts"
 import { type KeyHolder, refuseKeyInEnvironment, renewableKey } from "./key.ts"
@@ -139,6 +141,9 @@ export interface StatusReport {
   readonly inference: { readonly baseUrl: string | null; readonly key: "held" | "none" }
   readonly outdated: boolean
   readonly minDaemonVersion: string | null
+  /** How many of Impact's models (with tools) the engine offers; 0 before the catalogue was read. */
+  readonly models: number
+  readonly keepAwake: { readonly mode: KeepAwakeMode; readonly held: boolean }
   readonly message?: string | undefined
 }
 
@@ -151,7 +156,14 @@ export interface RunOptions {
   readonly roots?: ReadonlyArray<string> | undefined
   /** Serves an admitted browser connection; by default the `CodeRpcs` server (tests swap it). */
   readonly serve?: ((connection: AdmittedConnection) => Effect.Effect<void, never, Scope.Scope>) | undefined
+  /** Holding the machine awake (`keepawake.ts`): by default while a turn runs. */
+  readonly keepAwake?: KeepAwakeMode | undefined
+  /** Where the engine's own log lines go (the daemon's log file); stderr when absent. */
+  readonly writeLog?: ((line: string) => void) | undefined
 }
+
+/** How often `busy` keep-awake looks at the sessions. */
+const BUSY_POLL = Duration.seconds(2)
 
 /** Whether `minimum` is a newer version than `own` (unparseable versions never are). */
 export const isOutdated = (own: string, minimum: string) => {
@@ -183,14 +195,17 @@ export const runDaemon = Effect.fn("runDaemon")(function* (options: RunOptions) 
     inference: { baseUrl: null, key: "none" },
     outdated: false,
     minDaemonVersion: null,
+    models: 0,
+    keepAwake: { mode: options.keepAwake ?? "busy", held: false },
   }
   const update = (patch: Partial<StatusReport>) => {
     status = { ...status, ...patch }
   }
   let connections: Effect.Effect<number> = Effect.succeed(0)
+  let live = () => ({ models: status.models, keepAwake: status.keepAwake })
   const stop = yield* Deferred.make<void>()
   yield* serveControl(options.dataDir, {
-    status: () => ({ ...status, connections: Effect.runSync(connections) }),
+    status: () => ({ ...status, connections: Effect.runSync(connections), ...live() }),
     stop: () => Deferred.doneUnsafe(stop, Effect.void),
   })
 
@@ -221,6 +236,13 @@ export const runDaemon = Effect.fn("runDaemon")(function* (options: RunOptions) 
       nativeFetch,
     )
     globalThis.fetch = Object.assign(egress.global, { preconnect: () => undefined }) as typeof fetch
+
+    // Impact's models with tools, read before the engine boots (a failed read leaves only `options.model`), then
+    // every few hours and whenever a client names a model the list lacks.
+    const catalog = makeModelCatalog({ baseUrl: inference.baseUrl, fetch: egress.injected, callTag })
+    yield* catalog.refresh
+    yield* catalog.refresh.pipe(Effect.delay(REFRESH_EVERY), Effect.repeat(Schedule.forever), Effect.forkScoped)
+
     const engineContext = yield* Layer.build(
       Engine.layer({
         appVersion: pkg.version,
@@ -229,6 +251,8 @@ export const runDaemon = Effect.fn("runDaemon")(function* (options: RunOptions) 
         callTag,
         dataDir: options.dataDir,
         egress,
+        catalog,
+        writeLog: options.writeLog,
       }),
     )
     const server = yield* makeCodeServer({
@@ -237,6 +261,21 @@ export const runDaemon = Effect.fn("runDaemon")(function* (options: RunOptions) 
       roots: options.roots ?? [homedir()],
       dataDir: options.dataDir,
     })
+
+    const keepAwakeMode = options.keepAwake ?? "busy"
+    const keepAwake = yield* makeKeepAwake(
+      keepAwakeMode,
+      platformInhibitor((message) => runFork(Effect.logWarning(message))),
+    )
+    live = () => ({
+      models: catalog.current().length,
+      keepAwake: { mode: keepAwakeMode, held: keepAwake.held() },
+    })
+    if (keepAwakeMode === "busy") {
+      yield* Effect.sync(() =>
+        keepAwake.setBusy(server.hub.all().some(([, mapper]) => mapper.status()._tag !== "Idle")),
+      ).pipe(Effect.repeat(Schedule.spaced(BUSY_POLL)), Effect.forkScoped)
+    }
 
     const fetchGrant = hostGrants(api, machine)
     const connector = yield* makeConnector({

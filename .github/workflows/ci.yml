@@ -1,10 +1,11 @@
 name: ci
 
 # Typecheck, unit tests and the agent turn against the mock /v1 (from source, then from the compiled binary), the
-# builds of all three targets, and one copy of effect in the tree. Runs on Impact's self-hosted ARC scale set
-# impact-runners-daemon (GitHub-hosted runners are blocked by the account's billing). The repository is public, so it
-# runs only on a push to main and by hand: never on a pull request, whose workflow a fork could rewrite to reach the
-# self-hosted runners (fork workflows also need a maintainer's approval: approval_policy all_external_contributors).
+# builds of all five release targets (and their SHA256SUMS), and one copy of effect in the tree; releases are
+# release.yml's. Runs on Impact's self-hosted ARC scale set impact-runners-daemon (GitHub-hosted runners are blocked by
+# the account's billing). The repository is public, so it runs only on a push to main and by hand: never on a pull
+# request, whose workflow a fork could rewrite to reach the self-hosted runners (fork workflows also need a
+# maintainer's approval: approval_policy all_external_contributors).
 on:
   push:
     branches: [main]
