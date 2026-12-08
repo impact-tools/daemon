@@ -34,6 +34,12 @@ It runs with the user's privileges, next to their code and credentials: treat ev
   them last and children inherit them): Ask by default, web fetch/search, skills and image/video generation never
   offered, and the daemon's state directory (`~/.impactd`) denied to every file action and to shell commands that name
   it, in every mode. A new mode or rule keeps that directory's rules last.
+- Workspace RPCs (`src/server/{Projects,Git,Files,Terminals,State}.ts`): `git`/`gh` run as child processes without a
+  shell, with prompts off and a time limit, only in folders `Workspace.resolve` allows; a client's ref name never
+  starts with `-` (`refArg`). New paths go through `Workspace.resolveNew` (nearest existing folder resolved, never the
+  state directory). Worktrees and attachments live under `<first root>/.impact`, never in `~/.impactd`. Terminals
+  inherit the daemon's environment (no Impact credential: `refuseKeyInEnvironment`). Every row of `State.ts` has a
+  stable id and `updatedAt`, and every change goes through it (`subscribe`), since the web's replica mirrors it.
 - Clients reach files only inside the machine's roots (by default the home directory), never the state directory
   (`src/server/Workspace.ts`, paths compared after resolving symlinks); anything else is `PathRefused`.
 

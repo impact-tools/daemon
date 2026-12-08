@@ -38,6 +38,9 @@ const real = (file: string) => {
   }
 }
 
+/** A file's version hash (`FsRead.hash`, `FsWrite.expectedHash`): lowercase hex SHA-256 of its bytes. */
+export const hashBytes = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex")
+
 /** The opaque id of a project directory: a hash of its path, so the web never puts the path in an address. */
 export const projectId = (directory: string) =>
   createHash("sha256").update(path.resolve(directory)).digest("hex").slice(0, 16)
@@ -53,6 +56,11 @@ export const toProject = (directory: string): Project => ({
 export interface Workspace {
   /** `file` (relative to `directory`, or absolute) resolved inside the roots, or `PathRefused`. */
   readonly resolve: (directory: string, file?: string) => Effect.Effect<string, PathRefused>
+  /**
+   * `file` (relative to `directory`) as a path that may not exist yet: its nearest existing folder is resolved inside
+   * the roots, and the rest may not climb out (`..`) nor name the state directory.
+   */
+  readonly resolveNew: (directory: string, file: string) => Effect.Effect<string, PathRefused>
   /** Whether `directory` is a folder the client may reach. */
   readonly allows: (directory: string) => boolean
   /**
@@ -67,7 +75,10 @@ export interface Workspace {
     file: string,
     offset?: number,
     limit?: number,
-  ) => Effect.Effect<{ text: string | null; binary: boolean; size: number; truncated: boolean }, PathRefused>
+  ) => Effect.Effect<
+    { text: string | null; binary: boolean; size: number; truncated: boolean; hash?: string; modifiedAt?: number },
+    PathRefused
+  >
   readonly find: (directory: string, query: string, limit?: number) => Effect.Effect<ReadonlyArray<string>, PathRefused>
 }
 
@@ -104,8 +115,32 @@ export const makeWorkspace = (options: WorkspaceOptions): Workspace => {
     return { name: dirent.name, path: path.relative(directory, full), kind, ...(size === undefined ? {} : { size }) }
   }
 
+  const resolveNew = (directory: string, file: string) =>
+    Effect.gen(function* () {
+      const base = yield* resolve(directory)
+      const requested = path.resolve(base, file)
+      if (!isWithin(base, requested) && !roots().some((root) => isWithin(root, requested))) {
+        return yield* new PathRefused({ path: file, reason: "outside this machine's allowed folders" })
+      }
+      // the nearest folder that exists, resolved (a link inside a root may not lead out of it)
+      let existing = requested
+      const rest: Array<string> = []
+      while (real(existing) === undefined) {
+        const parent = path.dirname(existing)
+        if (parent === existing) return yield* new PathRefused({ path: file, reason: "no such folder" })
+        rest.unshift(path.basename(existing))
+        existing = parent
+      }
+      const resolved = path.join(real(existing)!, ...rest)
+      if (!allowsReal(real(existing)!) || isHidden(resolved)) {
+        return yield* new PathRefused({ path: file, reason: "outside this machine's allowed folders" })
+      }
+      return resolved
+    })
+
   return {
     resolve,
+    resolveNew,
     allows: (directory) => {
       const resolved = real(directory)
       return resolved !== undefined && allowsReal(resolved)
@@ -162,7 +197,13 @@ export const makeWorkspace = (options: WorkspaceOptions): Workspace => {
           },
           catch: () => new PathRefused({ path: file, reason: "not readable" }),
         })
-        if (bytes.subarray(0, 8192).includes(0)) return { text: null, binary: true, size: stat.size, truncated: false }
+        const version =
+          stat.size <= 8 * MAX_READ_BYTES
+            ? { hash: hashBytes(bytes), modifiedAt: stat.mtimeMs }
+            : { modifiedAt: stat.mtimeMs }
+        if (bytes.subarray(0, 8192).includes(0)) {
+          return { text: null, binary: true, size: stat.size, truncated: false, ...version }
+        }
         const lines = bytes.toString("utf8").split("\n")
         const first = Math.max(0, offset)
         const count = Math.max(0, Math.min(limit, DEFAULT_READ_LINES * 10))
@@ -172,7 +213,7 @@ export const makeWorkspace = (options: WorkspaceOptions): Workspace => {
           text = Buffer.from(text).subarray(0, MAX_READ_BYTES).toString("utf8")
           truncated = true
         }
-        return { text, binary: false, size: stat.size, truncated }
+        return { text, binary: false, size: stat.size, truncated, ...version }
       }),
     find: (directory, query, limit = 50) =>
       Effect.gen(function* () {

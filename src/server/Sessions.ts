@@ -65,8 +65,7 @@ export const makeSessionHub = Effect.fnUntraced(function* (engine: CodeEngineSha
       Effect.gen(function* () {
         for (const sessionId of engine.sessionsOf(event)) {
           const mapper = yield* ensure(sessionId)
-          const envelope = mapper.push(event, Date.now())
-          if (envelope !== undefined) yield* publish(envelope)
+          for (const envelope of mapper.pushAll(event, Date.now())) yield* publish(envelope)
         }
       }),
     )
@@ -77,10 +76,7 @@ export const makeSessionHub = Effect.fnUntraced(function* (engine: CodeEngineSha
     for (const [sessionId, mapper] of mappers) {
       yield* engine.log(sessionId, mapper.head >= 0 ? mapper.head : null).pipe(
         Stream.runForEach((event) =>
-          Effect.suspend(() => {
-            const envelope = mapper.push(event, event.created ?? Date.now())
-            return envelope === undefined ? Effect.void : publish(envelope)
-          }),
+          Effect.suspend(() => Effect.forEach(mapper.pushAll(event, event.created ?? Date.now()), publish)),
         ),
         Effect.ignore,
       )

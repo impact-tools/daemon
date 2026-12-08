@@ -161,7 +161,19 @@ async function agentTurn(client: CodeClient) {
   if (info.capabilities.includes(Capability.terminal)) {
     // The daemon's own PTY (opencode's, on bun-pty) once a release turns the terminal on: it must open and close.
     check("TerminalOpen", Exit.isSuccess(terminal), Exit.isFailure(terminal) ? String(terminal.cause) : undefined)
-    if (Exit.isSuccess(terminal)) await run(client.TerminalClose({ terminalId: terminal.value.terminalId }))
+    if (Exit.isSuccess(terminal)) {
+      // a command's bytes through TerminalAttach, then the shell closed
+      const { terminalId } = terminal.value
+      await run(client.TerminalWrite({ terminalId, data: new TextEncoder().encode("echo egress-$((6*7))\nexit\n") }))
+      const chunks = await Effect.runPromiseExit(
+        Stream.runCollect(client.TerminalAttach({ terminalId })).pipe(Effect.timeout("20 seconds")),
+      )
+      const text = Exit.isSuccess(chunks)
+        ? chunks.value.map((chunk) => new TextDecoder().decode(chunk.data)).join("")
+        : ""
+      check("TerminalAttach shows the shell's output", text.includes("egress-42"), text.slice(-200))
+      await run(client.TerminalClose({ terminalId }))
+    }
   } else {
     const refusal = Exit.isFailure(terminal) ? String(terminal.cause) : "opened"
     check("TerminalOpen refused (TerminalOff)", refusal.includes("TerminalOff"), refusal)

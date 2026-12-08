@@ -9,20 +9,25 @@
  * - Asks: permission replies (`once`/`reject`, checked against `shownHash`) and forms (`Asks.ts`).
  * - Workspace: `FsList`/`FsRead`/`FsFind` and `VcsStatus`/`VcsDiff`, inside the machine's roots only
  *   (`Workspace.ts`), else `PathRefused`.
- * - Terminal: off on every machine in the MVP (`TerminalOff`), and `terminal.v1` is not announced.
- * - `Info` announces what this daemon serves (`MVP_CAPABILITIES`).
+ * - Session history (`session.v2`): delete, fork, revert/unrevert, commands, attachments (`Files.ts`).
+ * - Projects and workspaces (`projects.v1`, `Projects.ts`): the registry and the git worktrees, in `State.ts`.
+ * - Git and PRs (`git.v1`, `Git.ts`), file changes (`fs.v1`, `fs.write.v1`, `Files.ts`), jobs, machine settings.
+ * - Terminals (`terminal.v1`, `Terminals.ts`): on unless `MachineConfig.terminalEnabled` is false.
+ * - `Info` announces what this daemon serves (`capabilities`).
  */
-import { Effect, Layer, type Scope, Stream } from "effect"
+import { Effect, Layer, Schedule, type Scope } from "effect"
 import { RpcServer } from "effect/rpc"
 import { createHash } from "node:crypto"
+import { homedir } from "node:os"
+import path from "node:path"
 import { CodeRpcSerialization, layerServerProtocol } from "../channel/effect.ts"
 import type { CodeEngineShape, EngineSession } from "../engine.ts"
-import { MVP_CAPABILITIES } from "../protocol/contract/Capabilities.ts"
+import { Capability, MVP_CAPABILITIES } from "../protocol/contract/Capabilities.ts"
 import type { SessionId } from "../protocol/contract/CodeEvent.ts"
 import {
   CodeRpcs,
   EngineFailed,
-  NotSupported,
+  GitFailed,
   PathRefused,
   type PermissionMode,
   type SessionSummary,
@@ -31,7 +36,12 @@ import {
 import type { AdmittedConnection } from "../relay/Admission.ts"
 import { dismissForm, pendingAsks, replyForm, replyPermission } from "./Asks.ts"
 import { makeSessionHub, type SessionHub } from "./Sessions.ts"
-import { makeWorkspace, toProject, type Workspace } from "./Workspace.ts"
+import { makeAttachments, makeFiles } from "./Files.ts"
+import * as Git from "./Git.ts"
+import { makeProjects, toProjectRow } from "./Projects.ts"
+import { type CodeState, openCodeState } from "./State.ts"
+import { makeTerminals } from "./Terminals.ts"
+import { makeWorkspace, projectId, toProject, type Workspace } from "./Workspace.ts"
 
 export interface CodeServerOptions {
   readonly engine: CodeEngineShape
@@ -42,6 +52,8 @@ export interface CodeServerOptions {
   readonly dataDir: string
   /** The mode a new session starts in (the machine's setting). */
   readonly permissionMode?: PermissionMode | undefined
+  /** The daemon's Code state (projects, workspaces, settings, terminals); opened under `dataDir` when absent. */
+  readonly state?: CodeState | undefined
 }
 
 /** Sessions per `SessionsList` page when the client names no limit, and at most. */
@@ -51,8 +63,21 @@ export const MAX_PAGE = 200
 const PROJECT_SCAN = 200
 
 const TERMINAL_OFF = "the terminal is off on this machine"
-const NOT_SUPPORTED = "this impactd does not serve it yet"
-const notSupported = () => Effect.fail(new NotSupported({ message: NOT_SUPPORTED }))
+/** How often the workspaces' branches are read again. */
+const REFRESH_EVERY = "15 seconds"
+
+/** What this daemon serves; the terminal only while it is on. */
+export const capabilities = (terminal: boolean): Array<string> => [
+  ...MVP_CAPABILITIES,
+  Capability.fs,
+  Capability.fsWrite,
+  Capability.projects,
+  Capability.sessionV2,
+  Capability.git,
+  Capability.jobs,
+  Capability.config,
+  ...(terminal ? [Capability.terminal] : []),
+]
 
 /**
  * The engine's id for a client's message: opencode's message ids start with `msg_`, so a client id becomes
@@ -70,6 +95,8 @@ export interface CodeServer {
   readonly serve: (connection: AdmittedConnection) => Effect.Effect<void, never, Scope.Scope>
   readonly hub: SessionHub
   readonly workspace: Workspace
+  /** Projects, workspaces, settings and terminals: what the replication to the web mirrors (`state.subscribe`). */
+  readonly state: CodeState
 }
 
 /** Builds the server (and its session hub, whose reader runs with the scope). */
@@ -77,7 +104,22 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
   const { engine } = options
   const hub = yield* makeSessionHub(engine)
   const workspace = makeWorkspace({ roots: options.roots, hidden: [options.dataDir] })
-  const defaultMode = options.permissionMode ?? "ask"
+  const state = options.state ?? openCodeState(options.dataDir)
+  const terminalEnabled = () => state.config().terminalEnabled !== false
+  const terminals = makeTerminals(state, terminalEnabled)
+  yield* Effect.addFinalizer(() => Effect.sync(() => terminals.closeAll()))
+  // `~/.impact` (worktrees, attachments) under the first root: the home directory unless the machine says otherwise
+  const home = options.roots[0] ?? homedir()
+  const projects = makeProjects({ state, workspace, engine, terminals, terminalEnabled, home })
+  const files = makeFiles(workspace)
+  const attachments = makeAttachments(workspace, path.join(home, ".impact", "attachments"))
+  // workspaces' branches (and worktrees made outside the daemon), for the replicated rows
+  yield* projects.refresh.pipe(Effect.repeat(Schedule.spaced(REFRESH_EVERY)), Effect.forkScoped)
+  const defaultMode = () => state.config().defaultMode ?? options.permissionMode ?? "ask"
+  /** A workspace folder a git RPC names, resolved inside the roots. */
+  const repo = (directory: string) => workspace.resolve(directory)
+
+  const workspaceIdOf = (directory: string) => state.workspaceOf(directory)?.id
 
   const summary = Effect.fnUntraced(function* (session: EngineSession) {
     const known = hub.known(session.id)
@@ -98,6 +140,10 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
       cost: session.cost,
       tokens: session.tokens,
       head,
+      archived: session.archived,
+      ...(workspaceIdOf(session.directory) === undefined ? {} : { workspaceId: workspaceIdOf(session.directory)! }),
+      ...(session.agent === undefined ? {} : { agent: session.agent }),
+      ...(session.model === undefined ? {} : { model: session.model }),
     } satisfies SessionSummary
   })
 
@@ -111,15 +157,20 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
         return {
           daemonVersion: options.daemonVersion,
           engine: { name: engine.name, version: engine.version },
-          capabilities: [...MVP_CAPABILITIES],
-          projects: directories.filter((directory) => workspace.allows(directory)).map(toProject),
-          permissionMode: defaultMode,
+          capabilities: capabilities(terminalEnabled()),
+          projects: [
+            ...state.projects().map(toProjectRow),
+            ...directories
+              .filter((directory) => workspace.allows(directory) && state.project(projectId(directory)) === undefined)
+              .map(toProject),
+          ],
+          permissionMode: defaultMode(),
         }
       }),
-    SessionsList: ({ directory, cursor, limit }) =>
+    SessionsList: ({ directory, archived, cursor, limit }) =>
       Effect.gen(function* () {
         const page = yield* engine
-          .listSessions({ directory, cursor, limit: Math.max(1, Math.min(limit ?? DEFAULT_PAGE, MAX_PAGE)) })
+          .listSessions({ directory, archived, cursor, limit: Math.max(1, Math.min(limit ?? DEFAULT_PAGE, MAX_PAGE)) })
           .pipe(Effect.orElseSucceed(() => ({ items: [], next: null })))
         const items = yield* Effect.forEach(
           page.items.filter((session) => workspace.allows(session.directory)),
@@ -127,11 +178,19 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
         )
         return { items, next: page.next }
       }),
-    SessionsCreate: ({ directory, title, agent, model }) =>
+    SessionsCreate: ({ directory, title, agent, model, variant }) =>
       Effect.gen(function* () {
         const resolved = yield* workspace.projectDirectory(directory)
+        const config = state.config()
         const session = yield* engine
-          .createSession({ directory: resolved, title, agent, model, mode: defaultMode })
+          .createSession({
+            directory: resolved,
+            title,
+            agent: agent ?? config.defaultAgent,
+            model: model ?? config.defaultModel,
+            variant,
+            mode: defaultMode(),
+          })
           .pipe(Effect.mapError((error) => new PathRefused({ path: directory, reason: error.message })))
         yield* hub.mapper(session.id)
         return yield* summary(session)
@@ -139,7 +198,7 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
     SessionRename: ({ sessionId, title }) => engine.renameSession(sessionId, title),
     SessionArchive: ({ sessionId, archived }) => engine.archiveSession(sessionId, archived),
     SessionSetMode: ({ sessionId, mode }) => engine.setMode(sessionId, mode),
-    SessionPrompt: ({ sessionId, clientMessageId, text, files, delivery, model, agent }) =>
+    SessionPrompt: ({ sessionId, clientMessageId, text, files, delivery, model, agent, variant }) =>
       Effect.gen(function* () {
         const session = yield* engine.getSession(sessionId)
         const attached = yield* Effect.forEach(files ?? [], (file) =>
@@ -154,6 +213,7 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
           files: attached,
           delivery,
           model,
+          variant,
           agent,
         })
       }),
@@ -184,52 +244,138 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
         if (path !== undefined) yield* workspace.resolve(resolved, path)
         return yield* engine.vcsDiff(resolved, path).pipe(Effect.orElseSucceed(() => ""))
       }),
-    TerminalOpen: () => Effect.fail(new TerminalOff({ message: TERMINAL_OFF })),
-    TerminalWrite: () => Effect.fail(new TerminalOff({ message: TERMINAL_OFF })),
-    TerminalResize: () => Effect.fail(new TerminalOff({ message: TERMINAL_OFF })),
-    TerminalClose: () => Effect.fail(new TerminalOff({ message: TERMINAL_OFF })),
-    TerminalAttach: () => Stream.fail(new TerminalOff({ message: TERMINAL_OFF })),
-    TerminalRename: () => Effect.fail(new TerminalOff({ message: TERMINAL_OFF })),
-    FsWatch: () => Stream.fail(new NotSupported({ message: NOT_SUPPORTED })),
-    SessionDelete: notSupported,
-    SessionFork: notSupported,
-    SessionRevert: notSupported,
-    SessionUnrevert: notSupported,
-    CommandsList: notSupported,
-    SessionCommand: notSupported,
-    AttachmentPut: notSupported,
-    JobCancel: notSupported,
-    FsCreate: notSupported,
-    FsRename: notSupported,
-    FsDelete: notSupported,
-    FsWrite: notSupported,
-    ProjectAdd: notSupported,
-    ProjectRemove: notSupported,
-    ProjectRename: notSupported,
-    ProjectSettingsSet: notSupported,
-    ProjectConfigRead: notSupported,
-    ProjectConfigWrite: notSupported,
-    WorkspaceCreate: notSupported,
-    WorkspaceUpdate: notSupported,
-    WorkspaceArchiveRisk: notSupported,
-    WorkspaceArchive: notSupported,
-    WorkspaceUnarchive: notSupported,
-    MachineConfigGet: notSupported,
-    MachineConfigSet: notSupported,
-    GitBranches: notSupported,
-    GitDiff: notSupported,
-    GitCommits: notSupported,
-    GitCommitDiff: notSupported,
-    GitDiscard: notSupported,
-    GitCommit: notSupported,
-    GitPush: notSupported,
-    GitPull: notSupported,
-    GitMerge: notSupported,
-    GitMergeFromBase: notSupported,
-    GitSwitchBranch: notSupported,
-    PrCreate: notSupported,
-    PrStatus: notSupported,
-    PrMerge: notSupported,
+    TerminalOpen: ({ directory, cols, rows, command, title }) =>
+      workspace
+        .projectDirectory(directory)
+        .pipe(
+          Effect.flatMap((resolved) =>
+            terminals.open({
+              directory: resolved,
+              workspaceId: workspaceIdOf(resolved) ?? null,
+              cols,
+              rows,
+              command,
+              title,
+            }),
+          ),
+        ),
+    TerminalWrite: ({ terminalId, data }) => terminals.write(terminalId, data),
+    TerminalResize: ({ terminalId, cols, rows }) => terminals.resize(terminalId, cols, rows),
+    TerminalClose: ({ terminalId }) => terminals.close(terminalId),
+    TerminalAttach: ({ terminalId, after }) => terminals.attach(terminalId, after),
+    TerminalRename: ({ terminalId, title }) => terminals.rename(terminalId, title),
+    FsCreate: ({ directory, path, kind }) => files.create(directory, path, kind),
+    FsRename: ({ directory, path, to }) => files.rename(directory, path, to),
+    FsDelete: ({ directory, path }) => files.remove(directory, path),
+    FsWrite: ({ directory, path, text, expectedHash }) => files.write(directory, path, text, expectedHash),
+    FsWatch: ({ directory, path }) => files.watch(directory, path),
+    SessionDelete: ({ sessionId }) => engine.deleteSession(sessionId),
+    SessionFork: ({ sessionId, messageId, directory }) =>
+      Effect.gen(function* () {
+        const target = directory === undefined ? undefined : yield* workspace.projectDirectory(directory)
+        const session = yield* engine
+          .forkSession({ sessionId, messageId, directory: target })
+          .pipe(
+            Effect.catchTag("EngineFailed", (error) =>
+              Effect.fail(new PathRefused({ path: directory ?? "", reason: error.message })),
+            ),
+          )
+        yield* hub.mapper(session.id)
+        return yield* summary(session)
+      }),
+    SessionRevert: ({ sessionId, messageId }) => engine.revert(sessionId, messageId),
+    SessionUnrevert: ({ sessionId }) => engine.unrevert(sessionId),
+    CommandsList: ({ directory }) =>
+      workspace.resolve(directory).pipe(
+        Effect.flatMap((resolved) => engine.commands(resolved).pipe(Effect.orElseSucceed(() => []))),
+        Effect.map((list) => list.map((command) => ({ ...command, source: "engine" }))),
+      ),
+    SessionCommand: ({ sessionId, command, args }) =>
+      engine.command({ sessionId, name: command.replace(/^\//, ""), args: args ?? "" }),
+    AttachmentPut: ({ name, bytes, path }) => attachments.put({ name, bytes, path }),
+    JobCancel: ({ sessionId, jobId }) => engine.cancelJob(sessionId, jobId),
+    ProjectAdd: ({ directory }) => projects.add(directory),
+    ProjectRemove: ({ projectId }) => projects.remove(projectId),
+    ProjectRename: ({ projectId, name }) => projects.rename(projectId, name),
+    ProjectSettingsSet: ({ projectId, icon, defaultBranch }) => projects.settings(projectId, { icon, defaultBranch }),
+    ProjectConfigRead: ({ projectId }) => projects.readConfig(projectId),
+    ProjectConfigWrite: ({ projectId, config, expectedRevision }) =>
+      projects.writeConfig(projectId, config, expectedRevision),
+    WorkspaceCreate: (input) => projects.createWorkspace(input),
+    WorkspaceUpdate: ({ workspaceId, title, pinned }) => projects.updateWorkspace(workspaceId, { title, pinned }),
+    WorkspaceArchiveRisk: ({ workspaceId }) => projects.archiveRisk(workspaceId),
+    WorkspaceArchive: ({ workspaceId }) => projects.archive(workspaceId),
+    WorkspaceUnarchive: ({ workspaceId }) => projects.unarchive(workspaceId),
+    MachineConfigGet: () => Effect.sync(() => projects.config()),
+    MachineConfigSet: ({ config }) => projects.setConfig(config),
+    GitBranches: ({ directory, query, remote, limit }) =>
+      repo(directory).pipe(Effect.flatMap((cwd) => Git.branches(cwd, { query, remote, limit }))),
+    GitDiff: ({ directory, mode, base, path }) =>
+      Effect.gen(function* () {
+        const cwd = yield* repo(directory)
+        if (path !== undefined) yield* workspace.resolveNew(cwd, path)
+        const against = base ?? (yield* projects.baseOf(cwd))
+        return yield* Git.diff(cwd, mode, against, path)
+      }),
+    GitCommits: ({ directory, base, limit }) =>
+      repo(directory).pipe(Effect.flatMap((cwd) => Git.commits(cwd, base, limit))),
+    GitCommitDiff: ({ directory, sha, path }) =>
+      repo(directory).pipe(Effect.flatMap((cwd) => Git.commitDiff(cwd, sha, path))),
+    GitDiscard: ({ directory, paths }) =>
+      Effect.gen(function* () {
+        const cwd = yield* repo(directory)
+        for (const file of paths) yield* workspace.resolveNew(cwd, file)
+        yield* Git.discard(cwd, paths)
+      }),
+    GitCommit: ({ directory, message, files: selected }) =>
+      Effect.gen(function* () {
+        const cwd = yield* repo(directory)
+        for (const file of selected ?? []) yield* workspace.resolveNew(cwd, file)
+        return yield* Git.commit(cwd, message, selected)
+      }),
+    GitPush: ({ directory, force }) => repo(directory).pipe(Effect.flatMap((cwd) => Git.push(cwd, force === true))),
+    GitPull: ({ directory, rebase }) => repo(directory).pipe(Effect.flatMap((cwd) => Git.pull(cwd, rebase === true))),
+    GitMerge: ({ directory, baseRef }) =>
+      Effect.gen(function* () {
+        const cwd = yield* repo(directory)
+        const record = state.workspaceOf(cwd)
+        const project = record === undefined ? undefined : state.project(record.projectId)
+        if (project === undefined)
+          return yield* new GitFailed({ message: "this folder is not a workspace of a project" })
+        const branch = yield* Git.currentBranch(cwd)
+        if (branch === null) return yield* new GitFailed({ message: "not on a branch (detached HEAD)" })
+        const target = baseRef ?? (yield* projects.baseOf(cwd))
+        if (target === null) return yield* new GitFailed({ message: "the project has no base branch" })
+        const checkedOut = yield* Git.currentBranch(project.directory)
+        if (checkedOut !== target) {
+          return yield* new GitFailed({
+            message: `the project's checkout is on ${checkedOut ?? "no branch"}, not ${target}`,
+            reason: "dirty",
+          })
+        }
+        return yield* Git.merge(project.directory, branch)
+      }),
+    GitMergeFromBase: ({ directory, base }) =>
+      Effect.gen(function* () {
+        const cwd = yield* repo(directory)
+        const target = base ?? (yield* projects.baseOf(cwd))
+        if (target === null) return yield* new GitFailed({ message: "the project has no base branch" })
+        // the base's upstream when there is one (fetched first), else the local branch
+        const upstream = yield* Git.git(cwd, ["rev-parse", "--abbrev-ref", `${target}@{upstream}`]).pipe(
+          Effect.map((out) => out.trim()),
+          Effect.orElseSucceed(() => null),
+        )
+        if (upstream !== null) {
+          yield* Git.git(cwd, ["fetch", "--quiet", upstream.split("/")[0]!], Git.NETWORK_TIMEOUT).pipe(Effect.ignore)
+        }
+        return yield* Git.merge(cwd, upstream ?? target)
+      }),
+    GitSwitchBranch: ({ directory, branch, create, from }) =>
+      repo(directory).pipe(Effect.flatMap((cwd) => Git.switchBranch(cwd, branch, create === true, from))),
+    PrCreate: ({ directory, title, body, base, draft }) =>
+      repo(directory).pipe(Effect.flatMap((cwd) => Git.prCreate(cwd, { title, body, base, draft }))),
+    PrStatus: ({ directory }) => repo(directory).pipe(Effect.flatMap((cwd) => Git.prStatus(cwd))),
+    PrMerge: ({ directory, method }) => repo(directory).pipe(Effect.flatMap((cwd) => Git.prMerge(cwd, method))),
   })
 
   const handlersLayer = CodeRpcs.toLayer(handlers)
@@ -248,5 +394,5 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
       Effect.andThen(Effect.never),
     )
 
-  return { serve, hub, workspace } satisfies CodeServer
+  return { serve, hub, workspace, state } satisfies CodeServer
 })

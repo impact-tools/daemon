@@ -1,0 +1,350 @@
+/**
+ * A smoke of each workspace RPC of 0.2.0 over the real channel (`code-client.ts`) against the booted engine
+ * (`code-harness.ts`): projects and `impact.json`, worktrees (create, archive, unarchive), git with a local bare
+ * remote (commit, push, pull, diff, discard, merges), files (write with a stale hash, watch), terminals (bytes and
+ * exit), session history (fork, revert, delete), commands, attachments and the machine's settings.
+ */
+import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import { Effect, Exit, Stream } from "effect"
+import { execFileSync } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import path from "node:path"
+import { generateKeyPair } from "../src/channel/index.ts"
+import type { SessionId } from "../src/protocol/contract/CodeEvent.ts"
+import { capabilities } from "../src/server/CodeServer.ts"
+import { type Connected, connect } from "./code-client.ts"
+import { type Booted, boot, until } from "./code-harness.ts"
+import { startMockV1 } from "./mock-v1.ts"
+
+const KEY = `isk_ws_${crypto.randomUUID().replaceAll("-", "")}`
+const root = mkdtempSync(path.join(tmpdir(), "impactd-ws-"))
+const v1 = startMockV1({ key: KEY, file: "SMOKE.md" })
+const home = path.join(root, "home")
+const dataDir = path.join(home, ".impactd")
+const project = path.join(home, "app")
+const remote = path.join(root, "remote.git")
+
+const run = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromise(effect)
+const runExit = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromiseExit(effect)
+const failure = (exit: Exit.Exit<unknown, unknown>) =>
+  Exit.isFailure(exit)
+    ? ((exit.cause.reasons[0] as { error?: { _tag?: string; reason?: string } } | undefined)?.error ?? {
+        _tag: "defect",
+      })
+    : { _tag: "success" }
+const git = (cwd: string, ...args: Array<string>) =>
+  execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "t",
+      GIT_AUTHOR_EMAIL: "t@t",
+      GIT_COMMITTER_NAME: "t",
+      GIT_COMMITTER_EMAIL: "t@t",
+    },
+  })
+
+describe("workspace RPCs", () => {
+  let booted: Booted
+  let ref: Connected
+
+  beforeAll(async () => {
+    mkdirSync(project, { recursive: true })
+    execFileSync("git", ["init", "-q", "--bare", "-b", "main", remote])
+    git(project, "init", "-q", "-b", "main")
+    git(project, "config", "user.name", "t")
+    git(project, "config", "user.email", "t@t")
+    writeFileSync(path.join(project, "README.md"), "# app\n")
+    git(project, "add", "-A")
+    git(project, "commit", "-q", "-m", "first")
+    git(project, "remote", "add", "origin", remote)
+    git(project, "push", "-q", "-u", "origin", "main")
+    booted = await boot({ dataDir, roots: [home], inferenceBaseUrl: v1.url, key: KEY })
+    ref = await connect(booted.server, generateKeyPair())
+  }, 60_000)
+  afterAll(async () => {
+    await ref?.close()
+    await booted?.close()
+    v1.stop()
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  test("Info announces every capability of 0.2.0", async () => {
+    const info = await run(ref.client.Info())
+    expect(info.capabilities).toEqual(capabilities(true))
+    for (const capability of [
+      "projects.v1",
+      "session.v2",
+      "git.v1",
+      "fs.v1",
+      "fs.write.v1",
+      "terminal.v1",
+      "jobs.v1",
+      "config.v1",
+    ]) {
+      expect(info.capabilities).toContain(capability)
+    }
+  })
+
+  let projectId: string
+  let worktreeId: string
+  let worktree: string
+
+  test("projects: add, rename, settings, impact.json", async () => {
+    const added = await run(ref.client.ProjectAdd({ directory: project }))
+    projectId = added.id
+    expect(added).toMatchObject({ name: "app", added: true, vcs: "git" })
+    expect((await run(ref.client.ProjectAdd({ directory: project }))).id).toBe(projectId)
+    expect(failure(await runExit(ref.client.ProjectAdd({ directory: "/etc" })))._tag).toBe("PathRefused")
+    expect((await run(ref.client.ProjectRename({ projectId, name: "My app" }))).name).toBe("My app")
+    expect((await run(ref.client.ProjectRename({ projectId, name: null }))).name).toBe("app")
+    const set = await run(ref.client.ProjectSettingsSet({ projectId, icon: "🚀", defaultBranch: "main" }))
+    expect(set).toMatchObject({ icon: "🚀", defaultBranch: "main" })
+    expect(
+      failure(await runExit(ref.client.ProjectSettingsSet({ projectId, icon: "data:text/html;base64,AA" })))._tag,
+    ).toBe("PathRefused")
+    const empty = await run(ref.client.ProjectConfigRead({ projectId }))
+    expect(empty.revision).toBeNull()
+    writeFileSync(path.join(project, "impact.json"), `{"mine":1}\n`)
+    const read = await run(ref.client.ProjectConfigRead({ projectId }))
+    const written = await run(
+      ref.client.ProjectConfigWrite({
+        projectId,
+        config: { worktree: { setup: ["echo setup-ran > setup.txt"], teardown: [] } },
+        expectedRevision: read.revision,
+      }),
+    )
+    expect(JSON.parse(readFileSync(path.join(project, "impact.json"), "utf8"))).toMatchObject({
+      mine: 1,
+      worktree: { setup: ["echo setup-ran > setup.txt"] },
+    })
+    expect(
+      failure(await runExit(ref.client.ProjectConfigWrite({ projectId, config: {}, expectedRevision: "stale" })))._tag,
+    ).toBe("FileChanged")
+    expect(written.revision).not.toBe(read.revision)
+    git(project, "add", "-A")
+    git(project, "commit", "-q", "-m", "config")
+    git(project, "push", "-q")
+  })
+
+  test("workspaces: the local checkout, a worktree (idempotent, with its setup), update", async () => {
+    const local = await run(ref.client.WorkspaceCreate({ projectId, kind: "local" }))
+    expect(local.workspace).toMatchObject({ kind: "local", directory: project, branch: "main" })
+    const made = await run(
+      ref.client.WorkspaceCreate({ projectId, kind: "worktree", branch: "feature-x", idempotencyKey: "k1" }),
+    )
+    worktreeId = made.workspace.id
+    worktree = made.workspace.directory
+    expect(made.workspace).toMatchObject({ kind: "worktree", branch: "feature-x" })
+    expect(worktree.startsWith(path.join(home, ".impact", "worktrees", "app"))).toBe(true)
+    expect(existsSync(path.join(worktree, "README.md"))).toBe(true)
+    expect(made.setupTerminalId).toBeDefined()
+    await until("setup ran", () => existsSync(path.join(worktree, "setup.txt")))
+    const again = await run(
+      ref.client.WorkspaceCreate({ projectId, kind: "worktree", branch: "feature-x", idempotencyKey: "k1" }),
+    )
+    expect(again.workspace.id).toBe(worktreeId)
+    const generated = await run(ref.client.WorkspaceCreate({ projectId, kind: "worktree" }))
+    expect(generated.workspace.branch).toMatch(/^[a-z]+-[a-z]+/)
+    expect(
+      failure(await runExit(ref.client.WorkspaceCreate({ projectId, kind: "worktree", branch: "feature-x" }))),
+    ).toMatchObject({
+      _tag: "GitFailed",
+      reason: "branch-exists",
+    })
+    const updated = await run(ref.client.WorkspaceUpdate({ workspaceId: worktreeId, title: "Feature X", pinned: true }))
+    expect(updated.title).toBe("Feature X")
+    expect(updated.pinnedAt).not.toBeNull()
+    expect(booted.server.state.workspaces().map((row) => row.id)).toContain(worktreeId)
+  })
+
+  test("files: write with a hash, a stale hash is refused, create/rename/delete, watch", async () => {
+    const first = await run(
+      ref.client.FsWrite({ directory: worktree, path: "src/a.ts", text: "one\n", expectedHash: null }),
+    )
+    expect(first.hash).toMatch(/^[0-9a-f]{64}$/)
+    const read = await run(ref.client.FsRead({ directory: worktree, path: "src/a.ts" }))
+    expect(read.hash).toBe(first.hash!)
+    await run(ref.client.FsWrite({ directory: worktree, path: "src/a.ts", text: "two\n", expectedHash: first.hash }))
+    expect(
+      failure(
+        await runExit(
+          ref.client.FsWrite({ directory: worktree, path: "src/a.ts", text: "x", expectedHash: first.hash }),
+        ),
+      )._tag,
+    ).toBe("FileChanged")
+    expect(
+      failure(await runExit(ref.client.FsWrite({ directory: worktree, path: "../../../../.impactd/x", text: "x" })))
+        ._tag,
+    ).toBe("PathRefused")
+    await run(ref.client.FsCreate({ directory: worktree, path: "tmp/new.txt", kind: "file" }))
+    await run(ref.client.FsRename({ directory: worktree, path: "tmp/new.txt", to: "tmp/renamed.txt" }))
+    expect(existsSync(path.join(worktree, "tmp/renamed.txt"))).toBe(true)
+    await run(ref.client.FsDelete({ directory: worktree, path: "tmp" }))
+    expect(existsSync(path.join(worktree, "tmp"))).toBe(false)
+    const watched = await run(
+      Stream.runCollect(ref.client.FsWatch({ directory: worktree, path: "src/a.ts" }).pipe(Stream.take(1))),
+    )
+    expect(watched[0]!.hash).toBe((await run(ref.client.FsRead({ directory: worktree, path: "src/a.ts" }))).hash!)
+  })
+
+  test("git: branches, diff, commit, commits, push to a bare remote, pull, discard, switch, merges, PRs", async () => {
+    const branches = await run(ref.client.GitBranches({ directory: worktree }))
+    expect(branches.current).toBe("feature-x")
+    expect(branches.branches.map((branch) => branch.name)).toEqual(
+      expect.arrayContaining(["main", "feature-x", "origin/main"]),
+    )
+    const diff = await run(ref.client.GitDiff({ directory: worktree, mode: "uncommitted" }))
+    expect(diff.files.map((file) => [file.path, file.status])).toEqual(
+      expect.arrayContaining([["src/a.ts", "untracked"]]),
+    )
+    expect(diff.patch).toContain("+two")
+    expect(failure(await runExit(ref.client.GitCommit({ directory: worktree, message: "  " })))).toMatchObject({
+      _tag: "GitFailed",
+      reason: "no-message",
+    })
+    const committed = await run(ref.client.GitCommit({ directory: worktree, message: "add a", files: ["src/a.ts"] }))
+    expect(committed.commit).toMatch(/^[0-9a-f]{40}$/)
+    const commits = await run(ref.client.GitCommits({ directory: worktree, base: "main" }))
+    expect(commits.map((commit) => commit.subject)).toEqual(["add a"])
+    expect(commits[0]!.pushed).toBe(false)
+    expect(await run(ref.client.GitCommitDiff({ directory: worktree, sha: committed.commit }))).toContain("+two")
+    const base = await run(ref.client.GitDiff({ directory: worktree, mode: "base" }))
+    expect(base.base).toBe("main")
+    expect(base.files.map((file) => file.path)).toEqual(["src/a.ts"])
+    await run(ref.client.GitPush({ directory: worktree }))
+    expect(git(remote, "branch", "--list", "feature-x")).toContain("feature-x")
+    expect((await run(ref.client.GitCommits({ directory: worktree, limit: 1 })))[0]!.pushed).toBe(true)
+    await run(ref.client.GitPull({ directory: worktree }))
+    writeFileSync(path.join(worktree, "README.md"), "changed\n")
+    await run(ref.client.GitDiscard({ directory: worktree, paths: ["README.md", "setup.txt"] }))
+    expect(readFileSync(path.join(worktree, "README.md"), "utf8")).toBe("# app\n")
+    expect(existsSync(path.join(worktree, "setup.txt"))).toBe(false)
+    await run(ref.client.GitMergeFromBase({ directory: worktree }))
+    await run(ref.client.GitMerge({ directory: worktree }))
+    expect(git(project, "log", "-1", "--format=%s").trim()).toBe("add a")
+    await run(ref.client.GitSwitchBranch({ directory: worktree, branch: "feature-y", create: true }))
+    expect((await run(ref.client.GitBranches({ directory: worktree, query: "feature-y" }))).current).toBe("feature-y")
+    await run(ref.client.GitSwitchBranch({ directory: worktree, branch: "feature-x" }))
+    // a local bare remote is no GitHub repository: a PR fails (gh missing, or gh refusing the remote), never hangs
+    expect(failure(await runExit(ref.client.PrStatus({ directory: worktree })))._tag).toMatch(/GitFailed|success/)
+  }, 60_000)
+
+  test("terminals: a command's bytes and exit, an interactive shell, attach after a cursor", async () => {
+    const opened = await run(
+      ref.client.TerminalOpen({ directory: worktree, cols: 80, rows: 24, command: "echo hi-term" }),
+    )
+    const chunks = await run(Stream.runCollect(ref.client.TerminalAttach({ terminalId: opened.terminalId })))
+    const text = chunks.map((chunk) => new TextDecoder().decode(chunk.data)).join("")
+    expect(text).toContain("hi-term")
+    expect(chunks.at(-1)!.exited).toEqual({ code: 0 })
+    const shell = await run(ref.client.TerminalOpen({ directory: worktree, cols: 80, rows: 24, title: "Shell" }))
+    await run(ref.client.TerminalRename({ terminalId: shell.terminalId, title: "Mine" }))
+    await run(ref.client.TerminalResize({ terminalId: shell.terminalId, cols: 100, rows: 30 }))
+    await run(
+      ref.client.TerminalWrite({
+        terminalId: shell.terminalId,
+        data: new TextEncoder().encode("echo abc-$((40+2))\n"),
+      }),
+    )
+    let seen = ""
+    let cursor = 0
+    await until("the shell answered", async () => {
+      const got = await run(
+        Stream.runCollect(
+          ref.client.TerminalAttach({ terminalId: shell.terminalId, after: cursor }).pipe(Stream.take(1)),
+        ),
+      )
+      seen += new TextDecoder().decode(got[0]!.data)
+      cursor = got[0]!.cursor
+      return seen.includes("abc-42")
+    })
+    expect(booted.server.state.terminals().find((row) => row.id === shell.terminalId)?.title).toBe("Mine")
+    await run(ref.client.TerminalClose({ terminalId: shell.terminalId }))
+    await run(ref.client.TerminalClose({ terminalId: shell.terminalId }))
+    expect(
+      failure(await runExit(ref.client.TerminalWrite({ terminalId: shell.terminalId, data: new Uint8Array([10]) })))
+        ._tag,
+    ).toBe("TerminalOff")
+  }, 30_000)
+
+  test("archive keeps the branch and removes the folder; unarchive brings it back", async () => {
+    const risk = await run(ref.client.WorkspaceArchiveRisk({ workspaceId: worktreeId }))
+    expect(risk).toMatchObject({ removesFolder: true, branch: "feature-x" })
+    const archived = await run(ref.client.WorkspaceArchive({ workspaceId: worktreeId }))
+    expect(archived.archivedAt).not.toBeNull()
+    expect(existsSync(worktree)).toBe(false)
+    expect(git(project, "branch", "--list", "feature-x")).toContain("feature-x")
+    const back = await run(ref.client.WorkspaceUnarchive({ workspaceId: worktreeId }))
+    expect(back.archivedAt).toBeNull()
+    expect(existsSync(path.join(worktree, "src/a.ts"))).toBe(true)
+    expect(failure(await runExit(ref.client.WorkspaceArchive({ workspaceId: "ws_nope" })))._tag).toBe(
+      "WorkspaceNotFound",
+    )
+  })
+
+  test("sessions: variant, fork, revert and unrevert, delete, the archived filter, commands, attachments, jobs", async () => {
+    const session = await run(ref.client.SessionsCreate({ directory: worktree, title: "history" }))
+    expect(session.workspaceId).toBe(worktreeId)
+    expect(session.archived).toBe(false)
+    const sent = await run(
+      ref.client.SessionPrompt({ sessionId: session.id, clientMessageId: "h-1", text: "hello there" }),
+    )
+    await run(booted.engine.waitIdle(session.id))
+    const forked = await run(ref.client.SessionFork({ sessionId: session.id }))
+    expect(forked.id).not.toBe(session.id)
+    expect(forked.directory).toBe(worktree)
+    await run(ref.client.SessionRevert({ sessionId: session.id, messageId: sent.messageId }))
+    await run(ref.client.SessionUnrevert({ sessionId: session.id }))
+    await run(ref.client.SessionArchive({ sessionId: forked.id, archived: true }))
+    const archived = await run(ref.client.SessionsList({ directory: worktree, archived: true }))
+    expect(archived.items.map((item) => item.id)).toContain(forked.id)
+    await run(ref.client.SessionDelete({ sessionId: forked.id }))
+    expect(failure(await runExit(ref.client.SessionDelete({ sessionId: forked.id as SessionId })))._tag).toBe(
+      "SessionNotFound",
+    )
+    expect(Array.isArray(await run(ref.client.CommandsList({ directory: worktree })))).toBe(true)
+    const put = await run(
+      ref.client.AttachmentPut({ name: "../a b.txt", mime: "text/plain", bytes: new TextEncoder().encode("ab") }),
+    )
+    await run(
+      ref.client.AttachmentPut({
+        name: "a",
+        mime: "text/plain",
+        bytes: new TextEncoder().encode("cd"),
+        path: put.path,
+      }),
+    )
+    expect(readFileSync(put.path, "utf8")).toBe("abcd")
+    expect(put.path.startsWith(path.join(home, ".impact", "attachments"))).toBe(true)
+    expect(failure(await runExit(ref.client.JobCancel({ sessionId: session.id, jobId: "job_nope" })))._tag).toMatch(
+      /EngineFailed|success/,
+    )
+  }, 60_000)
+
+  test("machine settings: set, get, and the terminal switch", async () => {
+    const set = await run(
+      ref.client.MachineConfigSet({
+        config: { defaultMode: "auto-edit", terminalProfiles: [{ name: "Claude", command: "claude" }] },
+      }),
+    )
+    expect(set).toMatchObject({ defaultMode: "auto-edit" })
+    expect(await run(ref.client.MachineConfigGet())).toEqual(set)
+    expect((await run(ref.client.Info())).permissionMode).toBe("auto-edit")
+    await run(ref.client.MachineConfigSet({ config: { terminalEnabled: false } }))
+    expect((await run(ref.client.Info())).capabilities).not.toContain("terminal.v1")
+    expect(failure(await runExit(ref.client.TerminalOpen({ directory: worktree, cols: 80, rows: 24 })))._tag).toBe(
+      "TerminalOff",
+    )
+    await run(ref.client.MachineConfigSet({ config: { terminalEnabled: true, defaultMode: "ask" } }))
+  })
+
+  test("removing the project keeps the files", async () => {
+    await run(ref.client.ProjectRemove({ projectId }))
+    expect(booted.server.state.projects()).toEqual([])
+    expect(existsSync(project)).toBe(true)
+    expect(failure(await runExit(ref.client.ProjectRemove({ projectId })))._tag).toBe("ProjectNotFound")
+  })
+})

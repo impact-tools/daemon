@@ -41,7 +41,13 @@ const tokens = (t: any) => ({
 const failure = (e: any) => ({ type: String(e?.type ?? "unknown"), message: String(e?.message ?? "") })
 const content = (c: any): any[] =>
   (Array.isArray(c) ? c : []).map((p: any) =>
-    p?.type === "text" ? { _tag: "Text", text: String(p.text ?? "") } : { _tag: "Media", mime: String(p?.mime ?? p?.mediaType ?? "application/octet-stream"), uri: String(p?.uri ?? p?.url ?? "") },
+    p?.type === "text"
+      ? { _tag: "Text", text: String(p.text ?? "") }
+      : {
+          _tag: "Media",
+          mime: String(p?.mime ?? p?.mediaType ?? "application/octet-stream"),
+          uri: String(p?.uri ?? p?.url ?? ""),
+        },
   )
 /** An opencode permission request (an event's data or a pending request) as the contract's ask. */
 export const permissionAsk = (d: any) => ({
@@ -61,7 +67,15 @@ const formAsk = (f: any) => ({
     title: x.title ?? x.key,
     ...(x.description !== undefined ? { description: x.description } : {}),
     kind: x.type === "external" ? "string" : x.type,
-    ...(x.options ? { options: x.options.map((o: any) => ({ value: String(o.value), label: String(o.label ?? o.value), ...(o.description !== undefined ? { description: o.description } : {}) })) } : {}),
+    ...(x.options
+      ? {
+          options: x.options.map((o: any) => ({
+            value: String(o.value),
+            label: String(o.label ?? o.value),
+            ...(o.description !== undefined ? { description: o.description } : {}),
+          })),
+        }
+      : {}),
     ...(x.custom !== undefined ? { custom: x.custom } : {}),
   })),
 })
@@ -73,7 +87,13 @@ export function translate(e: OcEvent, sessionId: string): CodeEvent | undefined 
     case "session.created":
       return d.parentID && d.sessionID !== sessionId
         ? undefined
-        : { _tag: "SessionCreated", title: d.title ?? "", directory: d.location?.directory ?? "", ...(d.agent ? { agent: d.agent } : {}), ...(d.parentID ? { parentId: d.parentID } : {}) } as any
+        : ({
+            _tag: "SessionCreated",
+            title: d.title ?? "",
+            directory: d.location?.directory ?? "",
+            ...(d.agent ? { agent: d.agent } : {}),
+            ...(d.parentID ? { parentId: d.parentID } : {}),
+          } as any)
     case "session.renamed":
       return { _tag: "SessionRenamed", title: d.title ?? "" }
     case "session.archived":
@@ -85,12 +105,26 @@ export function translate(e: OcEvent, sessionId: string): CodeEvent | undefined 
     case "session.agent.selected":
       return { _tag: "AgentSelected", agent: d.agent }
     case "session.model.selected":
-      return { _tag: "ModelSelected", provider: d.model?.providerID, model: d.model?.id, ...(d.model?.variant ? { variant: d.model.variant } : {}) } as any
+      return {
+        _tag: "ModelSelected",
+        provider: d.model?.providerID,
+        model: d.model?.id,
+        ...(d.model?.variant ? { variant: d.model.variant } : {}),
+      } as any
     case "session.inbox.enqueued":
       return d.item?.type === "user"
-        ? ({ _tag: "UserQueued", messageId: d.inboxID, text: d.item.payload?.text ?? "", delivery: d.item.delivery ?? "steer" } as any)
+        ? ({
+            _tag: "UserQueued",
+            messageId: d.inboxID,
+            text: d.item.payload?.text ?? "",
+            delivery: d.item.delivery ?? "steer",
+          } as any)
         : d.item?.type === "synthetic"
-          ? ({ _tag: "Notice", kind: String(d.item.payload?.metadata?.notice ?? d.item.payload?.metadata?.kind ?? "synthetic"), text: d.item.payload?.text ?? "" } as any)
+          ? ({
+              _tag: "Notice",
+              kind: String(d.item.payload?.metadata?.notice ?? d.item.payload?.metadata?.kind ?? "synthetic"),
+              text: d.item.payload?.text ?? "",
+            } as any)
           : undefined
     case "session.inbox.delivered":
       return { _tag: "UserDelivered", messageId: d.inboxID }
@@ -107,13 +141,37 @@ export function translate(e: OcEvent, sessionId: string): CodeEvent | undefined 
     case "session.execution.interrupted":
       return { _tag: "TurnEnded", outcome: "interrupted", reason: d.reason }
     case "session.step.started":
-      return { _tag: "StepStarted", messageId: d.assistantMessageID, agent: d.agent, provider: d.model?.providerID, model: d.model?.id } as any
+      return {
+        _tag: "StepStarted",
+        messageId: d.assistantMessageID,
+        agent: d.agent,
+        provider: d.model?.providerID,
+        model: d.model?.id,
+      } as any
     case "session.step.ended":
-      return { _tag: "StepEnded", messageId: d.assistantMessageID, finish: d.finish, tokens: tokens(d.tokens), ...(d.cost !== undefined ? { cost: d.cost } : {}), files: (d.files ?? []).map((f: any) => (typeof f === "string" ? f : f.path ?? f.file)) } as any
+      return {
+        _tag: "StepEnded",
+        messageId: d.assistantMessageID,
+        finish: d.finish,
+        tokens: tokens(d.tokens),
+        ...(d.cost !== undefined ? { cost: d.cost } : {}),
+        files: (d.files ?? []).map((f: any) => (typeof f === "string" ? f : (f.path ?? f.file))),
+      } as any
     case "session.step.failed":
-      return { _tag: "StepFailed", messageId: d.assistantMessageID, error: failure(d.error), ...(d.tokens ? { tokens: tokens(d.tokens) } : {}), ...(d.cost !== undefined ? { cost: d.cost } : {}) } as any
+      return {
+        _tag: "StepFailed",
+        messageId: d.assistantMessageID,
+        error: failure(d.error),
+        ...(d.tokens ? { tokens: tokens(d.tokens) } : {}),
+        ...(d.cost !== undefined ? { cost: d.cost } : {}),
+      } as any
     case "session.retry.scheduled":
-      return { _tag: "RetryScheduled", attempt: d.attempt ?? 0, at: d.at ?? d.time ?? 0, message: String(d.error?.message ?? d.message ?? "") }
+      return {
+        _tag: "RetryScheduled",
+        attempt: d.attempt ?? 0,
+        at: d.at ?? d.time ?? 0,
+        message: String(d.error?.message ?? d.message ?? ""),
+      }
     case "session.text.started":
       return { _tag: "TextStarted", messageId: d.assistantMessageID, part: d.ordinal }
     case "session.text.delta":
@@ -131,11 +189,23 @@ export function translate(e: OcEvent, sessionId: string): CodeEvent | undefined 
     case "session.tool.input.delta":
       return { _tag: "ToolInputDelta", messageId: d.assistantMessageID, callId: d.id, delta: d.delta ?? d.text ?? "" }
     case "session.tool.called":
-      return { _tag: "ToolCalled", messageId: d.assistantMessageID, callId: d.id, input: toJsonValue(d.input), providerExecuted: d.executed === true }
+      return {
+        _tag: "ToolCalled",
+        messageId: d.assistantMessageID,
+        callId: d.id,
+        input: toJsonValue(d.input),
+        providerExecuted: d.executed === true,
+      }
     case "session.tool.progress":
       return { _tag: "ToolProgress", messageId: d.assistantMessageID, callId: d.id, metadata: toJsonValue(d.metadata) }
     case "session.tool.success":
-      return { _tag: "ToolSucceeded", messageId: d.assistantMessageID, callId: d.id, content: content(d.content), ...(d.metadata !== undefined ? { metadata: toJsonValue(d.metadata) } : {}) } as any
+      return {
+        _tag: "ToolSucceeded",
+        messageId: d.assistantMessageID,
+        callId: d.id,
+        content: content(d.content),
+        ...(d.metadata !== undefined ? { metadata: toJsonValue(d.metadata) } : {}),
+      } as any
     case "session.tool.failed":
       return { _tag: "ToolFailed", messageId: d.assistantMessageID, callId: d.id, error: failure(d.error) }
     case "permission.asked":
@@ -157,15 +227,36 @@ export function translate(e: OcEvent, sessionId: string): CodeEvent | undefined 
     case "session.compaction.failed":
       return { _tag: "CompactionEnded", ok: false }
     case "session.revert.staged":
-      return { _tag: "RevertChanged", state: "staged" }
+      return {
+        _tag: "RevertChanged",
+        state: "staged",
+        ...(d.revert?.messageID ? { messageId: d.revert.messageID } : {}),
+      } as any
     case "session.revert.cleared":
       return { _tag: "RevertChanged", state: "cleared" }
     case "session.revert.committed":
       return { _tag: "RevertChanged", state: "committed" }
+    case "experimental.job.updated":
+      return d.info ? ({ _tag: "JobUpdated", job: job(d.info) } as any) : undefined
     default:
       return undefined
   }
 }
+
+/** An opencode job (`experimental.job.updated`) as the contract's `Job`. */
+export const job = (info: any) => ({
+  id: String(info.id),
+  kind: String(info.kind ?? "unknown"),
+  status: String(info.status ?? "running"),
+  ...(info.title !== undefined ? { title: String(info.title) } : {}),
+  startedAt: Number(info.time?.started ?? 0),
+  ...(info.time?.completed !== undefined ? { endedAt: Number(info.time.completed) } : {}),
+  ...(info.kind === "shell" && info.command !== undefined ? { command: String(info.command) } : {}),
+  ...(info.kind === "subagent" && info.childSessionID !== undefined ? { childId: String(info.childSessionID) } : {}),
+})
+
+/** The tool whose calls carry the agent's plan (opencode's opt-in `todowrite`). */
+export const TODO_TOOL = "todowrite"
 
 /**
  * Deliberately dropped (no transcript meaning, or internal): step.first-token, step.streamed,
@@ -194,6 +285,10 @@ export interface Open {
   readonly forms: Map<string, any>
   status: any
   usage: { cost: number; tokens: any } | null
+  todos?: ReadonlyArray<{ content: string; status: string }>
+  readonly jobs: Map<string, any>
+  context?: { tokens: number; limit?: number; model?: string }
+  revertedTo?: string
 }
 
 /**
@@ -202,7 +297,7 @@ export interface Open {
  */
 export const sessionsOf = (e: OcEvent): ReadonlyArray<string> => {
   const d = e.data ?? {}
-  const own = d.sessionID ?? d.form?.sessionID
+  const own = d.sessionID ?? d.form?.sessionID ?? d.info?.sessionID
   const ids: Array<string> = typeof own === "string" ? [own] : []
   if (e.type === "session.created" && typeof d.parentID === "string") ids.push(d.parentID)
   return ids
@@ -212,8 +307,35 @@ export const sessionsOf = (e: OcEvent): ReadonlyArray<string> => {
 export class Mapper {
   head = -1
   live = 0
-  readonly open: Open = { parts: new Map(), permissions: new Map(), forms: new Map(), status: { _tag: "Idle" }, usage: null }
-  constructor(readonly sessionId: string) {}
+  readonly open: Open = {
+    parts: new Map(),
+    permissions: new Map(),
+    forms: new Map(),
+    status: { _tag: "Idle" },
+    usage: null,
+    jobs: new Map(),
+  }
+  /** tool names by call id (the plan tool is found by its name), and the model of the running step */
+  private readonly tools = new Map<string, string>()
+  private model: string | undefined
+  /** live events derived from the last pushed one (the plan, the context window), handed out by `pushAll` */
+  private extras: Array<CodeEvent> = []
+  /**
+   * `contextLimit` answers a model's context window (Impact's catalogue), for `ContextUsage.limit`.
+   */
+  constructor(
+    readonly sessionId: string,
+    private readonly contextLimit: (model: string) => number | undefined = () => undefined,
+  ) {}
+
+  /** `push`, followed by the live events derived from it (`TodosUpdated`, `ContextUsage`). */
+  pushAll(e: OcEvent, now: number): Array<CodeEnvelope> {
+    this.extras = []
+    const first = this.push(e, now)
+    const derived = this.extras.map((event) => this.wrap(e, event, now, true))
+    this.extras = []
+    return first === undefined ? derived : [first, ...derived]
+  }
 
   /** Feed one bus event (any session); returns the envelope for this session, if any. */
   push(e: OcEvent, now: number): CodeEnvelope | undefined {
@@ -222,7 +344,17 @@ export class Mapper {
     // child sessions announce themselves in the parent's stream; the event is durable in the CHILD's log, so in the
     // parent's stream it is live (it carries the parent's head, never a seq of its own)
     if (e.type === "session.created" && d.parentID === this.sessionId) {
-      return this.wrap(e, { _tag: "ChildSession", childId: d.sessionID, title: d.title ?? "", ...(d.agent ? { agent: d.agent } : {}) } as any, now, true)
+      return this.wrap(
+        e,
+        {
+          _tag: "ChildSession",
+          childId: d.sessionID,
+          title: d.title ?? "",
+          ...(d.agent ? { agent: d.agent } : {}),
+        } as any,
+        now,
+        true,
+      )
     }
     const sid = d.sessionID ?? d.form?.sessionID
     if (sid !== this.sessionId) return undefined
@@ -239,7 +371,13 @@ export class Mapper {
 
   private wrap(e: OcEvent, event: CodeEvent, now: number, live = false): CodeEnvelope {
     const durable = e.durable !== undefined && !live
-    return { sessionId: this.sessionId as any, seq: this.head, live: durable ? 0 : ++this.live, at: e.created ?? now, event }
+    return {
+      sessionId: this.sessionId as any,
+      seq: this.head,
+      live: durable ? 0 : ++this.live,
+      at: e.created ?? now,
+      event,
+    }
   }
 
   private track(ev: any, now: number) {
@@ -258,7 +396,12 @@ export class Mapper {
         o.parts.delete(key("T", ev.messageId, ev.part))
         break
       case "ReasoningStarted":
-        o.parts.set(key("R", ev.messageId, ev.part), { _tag: "Reasoning", messageId: ev.messageId, part: ev.part, text: "" })
+        o.parts.set(key("R", ev.messageId, ev.part), {
+          _tag: "Reasoning",
+          messageId: ev.messageId,
+          part: ev.part,
+          text: "",
+        })
         break
       case "ReasoningDelta": {
         const p = o.parts.get(key("R", ev.messageId, ev.part))
@@ -269,11 +412,31 @@ export class Mapper {
         o.parts.delete(key("R", ev.messageId, ev.part))
         break
       case "ToolStarted":
-        o.parts.set(key("C", ev.messageId, ev.callId), { _tag: "ToolInput", messageId: ev.messageId, callId: ev.callId, name: ev.name, text: "" })
+        this.tools.set(ev.callId, ev.name)
+        o.parts.set(key("C", ev.messageId, ev.callId), {
+          _tag: "ToolInput",
+          messageId: ev.messageId,
+          callId: ev.callId,
+          name: ev.name,
+          text: "",
+        })
         break
       case "ToolCalled": {
         const p = o.parts.get(key("C", ev.messageId, ev.callId))
-        o.parts.set(key("C", ev.messageId, ev.callId), { _tag: "ToolRunning", messageId: ev.messageId, callId: ev.callId, name: p?.name ?? "?" })
+        const todos = (ev.input as any)?.todos
+        if (this.tools.get(ev.callId) === TODO_TOOL && Array.isArray(todos)) {
+          o.todos = todos.map((t: any) => ({
+            content: String(t?.content ?? ""),
+            status: String(t?.status ?? "pending"),
+          }))
+          this.extras.push({ _tag: "TodosUpdated", todos: o.todos } as any)
+        }
+        o.parts.set(key("C", ev.messageId, ev.callId), {
+          _tag: "ToolRunning",
+          messageId: ev.messageId,
+          callId: ev.callId,
+          name: p?.name ?? "?",
+        })
         break
       }
       case "ToolProgress": {
@@ -300,8 +463,28 @@ export class Mapper {
       case "Usage":
         o.usage = { cost: ev.cost, tokens: ev.tokens }
         break
+      case "StepStarted":
+        this.model = ev.model
+        break
+      case "JobUpdated":
+        if (ev.job.status === "running") o.jobs.set(ev.job.id, ev.job)
+        else o.jobs.delete(ev.job.id)
+        break
+      case "RevertChanged":
+        o.revertedTo = ev.state === "staged" ? ev.messageId : undefined
+        break
       case "StepEnded":
       case "StepFailed": {
+        if (ev._tag === "StepEnded") {
+          const t = ev.tokens
+          const limit = this.model === undefined ? undefined : this.contextLimit(this.model)
+          o.context = {
+            tokens: t.input + t.cacheRead + t.cacheWrite + t.output,
+            ...(limit === undefined ? {} : { limit }),
+            ...(this.model === undefined ? {} : { model: this.model }),
+          }
+          this.extras.push({ _tag: "ContextUsage", context: o.context } as any)
+        }
         // durable usage: a client that only replays the log still gets the session totals in Synced
         if (!ev.tokens && ev.cost === undefined) break
         const u = o.usage ?? { cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 } }
@@ -339,6 +522,10 @@ export class Mapper {
         forms: [...o.forms.values()],
         status: asks > 0 ? { _tag: "WaitingForYou", asks } : o.status,
         usage: o.usage,
+        ...(o.todos === undefined ? {} : { todos: o.todos }),
+        ...(o.jobs.size === 0 ? {} : { jobs: [...o.jobs.values()] }),
+        ...(o.context === undefined ? {} : { context: o.context }),
+        ...(o.revertedTo === undefined ? {} : { revertedTo: o.revertedTo }),
       } as any,
     }
   }

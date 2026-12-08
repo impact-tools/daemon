@@ -22,7 +22,8 @@ import path from "node:path"
 import pkg from "../package.json" with { type: "json" }
 import { generateKeyPair } from "../src/channel/index.ts"
 import { UNAVAILABLE_TOOLS } from "../src/engine.ts"
-import { askHash, MVP_CAPABILITIES } from "../src/protocol/contract/Capabilities.ts"
+import { askHash } from "../src/protocol/contract/Capabilities.ts"
+import { capabilities } from "../src/server/CodeServer.ts"
 import { CodeEnvelope, isKnownCodeEvent, type SessionId } from "../src/protocol/contract/CodeEvent.ts"
 import { type Connected, connect } from "./code-client.ts"
 import { type Booted, boot, durable, events, until, watch } from "./code-harness.ts"
@@ -75,9 +76,9 @@ describe("CodeRpcs over the channel", () => {
     await booted?.close()
   })
 
-  test("Info announces the MVP capabilities, the engine and the default mode", async () => {
+  test("Info announces the capabilities, the engine and the default mode", async () => {
     const info = await run(ref.client.Info())
-    expect(info.capabilities).toEqual([...MVP_CAPABILITIES])
+    expect(info.capabilities).toEqual(capabilities(true))
     expect(info.engine).toEqual({ name: "opencode", version: "2.4.3" })
     expect(info.permissionMode).toBe("ask")
     expect(info.daemonVersion).toBe(pkg.version)
@@ -285,7 +286,7 @@ describe("CodeRpcs over the channel", () => {
 
   test("FsRead and FsList stay inside the roots and out of the state directory", async () => {
     const read = await run(ref.client.FsRead({ directory: project, path: "README.md" }))
-    expect(read).toEqual({ text: "# project\n", binary: false, size: 10, truncated: false })
+    expect(read).toMatchObject({ text: "# project\n", binary: false, size: 10, truncated: false })
     for (const [directory, file] of [
       ["/etc", "hostname"],
       [project, "../../../../etc/hostname"],
@@ -300,8 +301,8 @@ describe("CodeRpcs over the channel", () => {
     expect(listed.map((entry) => entry.name).sort()).toEqual(["other", "project"])
     expect(failureTag(await runExit(ref.client.SessionsCreate({ directory: "/etc" })))).toBe("PathRefused")
     expect(failureTag(await runExit(ref.client.VcsStatus({ directory: "/etc" })))).toBe("PathRefused")
-    expect(failureTag(await runExit(ref.client.TerminalOpen({ directory: project, cols: 80, rows: 24 })))).toBe(
-      "TerminalOff",
+    expect(failureTag(await runExit(ref.client.TerminalOpen({ directory: "/etc", cols: 80, rows: 24 })))).toBe(
+      "PathRefused",
     )
     const status = await run(ref.client.VcsStatus({ directory: project }))
     expect(Array.isArray(status.files)).toBe(true)

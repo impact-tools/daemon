@@ -23,7 +23,7 @@ browser (impact-relay.com/code) ──WSS──▶ relay (Cloudflare Worker + Du
 
 ## Status
 
-0.1.0, the first release. What works and is tested:
+0.2.0. What works and is tested:
 
 - `impactd login` (device flow as client `impact-daemon`, or a join token typed at a prompt) and the credentials file
   `~/.impactd/machine.json` (0600; a corrupted one stops the daemon with exit code 78).
@@ -31,6 +31,12 @@ browser (impact-relay.com/code) ──WSS──▶ relay (Cloudflare Worker + Du
   (control socket with ping, jittered backoff, 4401/4409 handling; a data socket per browser connection with Noise NK
   and the admission check), serving `CodeRpcs` to admitted browsers: sessions, prompts, the event stream with replay,
   permission asks, files and diffs inside the machine's roots. `impactd status` / `stop` over a local control socket.
+- The workspace RPCs of Impact Code (0.2.0): a project registry and `impact.json` settings; workspaces as git worktrees
+  under `~/.impact/worktrees` (create from a base or an existing branch, archive with the branch kept, unarchive);
+  session delete, fork, revert/unrevert, slash commands and attachments; git (branches, diffs, commits, push, pull,
+  discard, merges) and PRs through the machine's `gh`; file create/rename/delete/write (with a version check) and
+  watch; terminals (a PTY per terminal, output through `TerminalAttach`, off with `MachineConfig.terminalEnabled`);
+  the agent's plan, background jobs and context window as events. State in `~/.impactd/code/state.json`.
 - Every model of Impact's catalogue with tools (`GET /v1/models` with the machine key, read at start, every 6 h and
   when a client names a model the list lacks): the web's model picker works for all of them.
 - Keep-awake (`--keep-awake busy|always|off`, default `busy`: only while a turn runs) and the log file
@@ -38,11 +44,11 @@ browser (impact-relay.com/code) ──WSS──▶ relay (Cloudflare Worker + Du
 - `impactd smoke`: one real agent turn (read + shell) against an Impact-shaped `/v1`, from source and from the compiled
   binary. The egress guard and key injection (`src/egress.ts`).
 - The deny-all check (`bun run egress`, CI job `egress`): the compiled binary logs in, starts, serves a session whose
-  agent runs a shell command with a PTY, refuses the terminal, idles 5.5 minutes and stops, in a network namespace that
+  agent runs a shell command with a PTY, opens a terminal and reads its output, idles 5.5 minutes and stops, in a network namespace that
   records every connection attempt (DNS, TCP, UDP, ICMP, listening sockets). It passes only with none besides the mocked
   `/v1`, API and relay, and only when its self-test shows the observer sees each kind of attempt.
 
-Not yet: terminals over the relay, auto-update (a new version comes with a new CLI), signing and notarization, macOS
+Not yet: auto-update (a new version comes with a new CLI), signing and notarization, macOS
 and Windows runs (built, not executed in CI), a keychain for the machine token.
 
 ## Releases

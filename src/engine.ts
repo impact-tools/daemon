@@ -167,6 +167,8 @@ export const hardenedConfig = (
   lsp: false,
   formatter: false,
   websearch: false,
+  // The agent's plan (`todowrite`, opencode's opt-in flag): shown as the track bar's task list.
+  experimental: { todo: true },
   // "-<id>" removes a built-in plugin. These three poll a local model server (LM Studio on 127.0.0.1:1234, Ollama on
   // :11434, vLLM's :8000/health) from boot on; the egress guard would refuse them, but they should not be tried.
   plugins: LOCAL_MODEL_DISCOVERY.map((id) => `-${id}`),
@@ -314,6 +316,8 @@ export interface EngineSession {
   readonly directory: string
   readonly parentId?: string | undefined
   readonly agent?: string | undefined
+  /** the Impact model id */
+  readonly model?: string | undefined
   readonly archived: boolean
   readonly updatedAt: number
   readonly cost: number
@@ -325,6 +329,8 @@ export interface EngineSession {
 export interface SessionMapper {
   readonly head: number
   push(event: EngineEvent, now: number): CodeEnvelope | undefined
+  /** `push`, then the live events derived from the event (the plan, the context window). */
+  pushAll(event: EngineEvent, now: number): ReadonlyArray<CodeEnvelope>
   synced(): CodeEnvelope
   readonly permissions: () => ReadonlyArray<PermissionAsk>
   readonly forms: () => ReadonlyArray<FormAsk>
@@ -351,6 +357,7 @@ export interface CodeEngineShape {
     readonly title?: string | undefined
     readonly agent?: CodeAgent | undefined
     readonly model?: string | undefined
+    readonly variant?: string | undefined
     readonly mode: PermissionMode
     /** Rules between the mode's and the protected directory's (`smoke` lets its shell command run unasked). */
     readonly extraRules?: ReadonlyArray<Rule> | undefined
@@ -358,9 +365,29 @@ export interface CodeEngineShape {
   readonly getSession: (sessionId: string) => Effect.Effect<EngineSession, SessionNotFound>
   readonly listSessions: (input: {
     readonly directory?: string | undefined
+    readonly archived?: boolean | undefined
     readonly cursor?: string | undefined
     readonly limit: number
   }) => Effect.Effect<{ readonly items: ReadonlyArray<EngineSession>; readonly next: string | null }, EngineFailed>
+  readonly deleteSession: (sessionId: string) => Effect.Effect<void, SessionNotFound>
+  /** A copy of the session through `messageId` (included; all of it when absent), moved to `directory` when given. */
+  readonly forkSession: (input: {
+    readonly sessionId: string
+    readonly messageId?: string | undefined
+    readonly directory?: string | undefined
+  }) => Effect.Effect<EngineSession, SessionNotFound | EngineFailed>
+  /** Rewinds to just before `messageId`, conversation and files together (staged until the next prompt). */
+  readonly revert: (sessionId: string, messageId: string) => Effect.Effect<void, SessionNotFound | EngineFailed>
+  readonly unrevert: (sessionId: string) => Effect.Effect<void, SessionNotFound | EngineFailed>
+  readonly commands: (
+    directory: string,
+  ) => Effect.Effect<ReadonlyArray<{ readonly name: string; readonly description?: string | undefined }>, EngineFailed>
+  readonly command: (input: {
+    readonly sessionId: string
+    readonly name: string
+    readonly args: string
+  }) => Effect.Effect<void, SessionNotFound | EngineFailed>
+  readonly cancelJob: (sessionId: string, jobId: string) => Effect.Effect<void, SessionNotFound | EngineFailed>
   readonly renameSession: (sessionId: string, title: string) => Effect.Effect<void, SessionNotFound>
   readonly archiveSession: (sessionId: string, archived: boolean) => Effect.Effect<void, SessionNotFound>
   readonly setMode: (sessionId: string, mode: PermissionMode) => Effect.Effect<void, SessionNotFound>
@@ -371,6 +398,7 @@ export interface CodeEngineShape {
     readonly files: ReadonlyArray<string>
     readonly delivery?: "steer" | "queue" | undefined
     readonly model?: string | undefined
+    readonly variant?: string | undefined
     readonly agent?: CodeAgent | undefined
   }) => Effect.Effect<{ readonly messageId: string }, SessionNotFound | EngineFailed>
   readonly interrupt: (sessionId: string, resume: boolean) => Effect.Effect<boolean, SessionNotFound>
@@ -422,6 +450,7 @@ const toSession = (info: any): EngineSession => {
     directory: String(info.location?.directory ?? ""),
     parentId: info.parentID === undefined ? undefined : String(info.parentID),
     agent: info.agent === undefined ? undefined : String(info.agent),
+    model: info.model?.id === undefined ? undefined : String(info.model.id),
     archived: info.time?.archived !== undefined,
     updatedAt: millis(info.time?.updated),
     cost: Number(info.cost ?? 0),
@@ -495,12 +524,16 @@ export const makeCodeEngine = (
       ),
     sessionsOf,
     mapper: (id) => {
-      const mapper = new Mapper(id)
+      const mapper = new Mapper(
+        id,
+        (model) => options.catalog?.current().find((listed) => listed.id === model)?.contextTokens,
+      )
       return {
         get head() {
           return mapper.head
         },
         push: (event, now) => mapper.push(event, now),
+        pushAll: (event, now) => mapper.pushAll(event, now),
         synced: () => mapper.synced(),
         permissions: () => [...mapper.open.permissions.values()],
         forms: () => [...mapper.open.forms.values()],
@@ -523,7 +556,15 @@ export const makeCodeEngine = (
             location: { directory },
             ...(input.title === undefined ? {} : { title: input.title }),
             ...(input.agent === undefined ? {} : { agent: input.agent as any }),
-            ...(input.model === undefined ? {} : { model: { id: input.model, providerID: PROVIDER_ID } as any }),
+            ...(input.model === undefined
+              ? {}
+              : {
+                  model: {
+                    id: input.model,
+                    providerID: PROVIDER_ID,
+                    ...(input.variant === undefined ? {} : { variant: input.variant }),
+                  } as any,
+                }),
             metadata: { [MODE_METADATA_KEY]: input.mode },
             permissions: impactRules(input.mode, options.dataDir, directory, input.extraRules),
           } as any) as Effect.Effect<any, unknown>
@@ -537,6 +578,7 @@ export const makeCodeEngine = (
           limit: input.limit,
           order: "desc",
           ...(input.directory === undefined ? {} : { directory: absolutePath(input.directory) }),
+          ...(input.archived === undefined ? {} : { archived: input.archived }),
           ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
         }) as Effect.Effect<any, unknown>
       ).pipe(
@@ -545,6 +587,99 @@ export const makeCodeEngine = (
           next: page.cursor?.next ?? null,
         })),
         Effect.mapError(engineFailed),
+      ),
+    deleteSession: (id) =>
+      getInfo(id).pipe(
+        Effect.andThen(client.sessions.remove({ sessionID: id }) as Effect.Effect<void, unknown>),
+        Effect.mapError(notFound(id)),
+      ),
+    forkSession: (input) =>
+      Effect.gen(function* () {
+        const info = yield* getInfo(input.sessionId)
+        // opencode forks the messages BEFORE a message: "through messageId" is "before the one after it".
+        let before: string | undefined
+        if (input.messageId !== undefined) {
+          const messages = yield* (
+            client.sessions.context({ sessionID: input.sessionId }) as Effect.Effect<any, unknown>
+          ).pipe(Effect.mapError(engineFailed))
+          const ids: Array<string> = (Array.isArray(messages) ? messages : (messages?.data ?? [])).map((m: any) =>
+            String(m.id),
+          )
+          const at = ids.indexOf(input.messageId)
+          before = at >= 0 ? ids[at + 1] : undefined
+        }
+        const forked = yield* (
+          client.sessions.fork({
+            sessionID: input.sessionId,
+            ...(before === undefined ? {} : { before }),
+          }) as Effect.Effect<any, unknown>
+        ).pipe(Effect.mapError(engineFailed))
+        const directory = input.directory ?? info.location?.directory
+        if (input.directory !== undefined && input.directory !== info.location?.directory) {
+          yield* (
+            oc.sessions.move({
+              sessionID: forked.id,
+              directory: absolutePath(input.directory),
+            } as any) as Effect.Effect<void, unknown>
+          ).pipe(Effect.mapError(engineFailed))
+        }
+        // The copy keeps the source's mode, with the rules of the folder it works in.
+        const mode = info.metadata?.[MODE_METADATA_KEY] === "auto-edit" ? "auto-edit" : "ask"
+        yield* update(String(forked.id), {
+          metadata: { ...forked.metadata, [MODE_METADATA_KEY]: mode },
+          permissions: impactRules(mode, options.dataDir, directory),
+        })
+        return toSession(yield* getInfo(String(forked.id)))
+      }),
+    revert: (id, messageId) =>
+      getInfo(id).pipe(
+        Effect.andThen(
+          (
+            client.sessions.revert.stage({ sessionID: id, messageID: messageId, files: true }) as Effect.Effect<
+              any,
+              unknown
+            >
+          ).pipe(Effect.mapError(engineFailed)),
+        ),
+        Effect.asVoid,
+      ),
+    unrevert: (id) =>
+      getInfo(id).pipe(
+        Effect.andThen(
+          (client.sessions.revert.clear({ sessionID: id }) as Effect.Effect<void, unknown>).pipe(
+            Effect.mapError(engineFailed),
+          ),
+        ),
+      ),
+    commands: (directory) =>
+      (client.command.list({ location: { directory } }) as Effect.Effect<any, unknown>).pipe(
+        Effect.map((answer) =>
+          (answer?.data ?? []).map((command: any) => ({
+            name: String(command.name),
+            ...(command.description === undefined ? {} : { description: String(command.description) }),
+          })),
+        ),
+        Effect.mapError(engineFailed),
+      ),
+    command: (input) =>
+      getInfo(input.sessionId).pipe(
+        Effect.andThen(
+          (
+            client.sessions.command({
+              sessionID: input.sessionId,
+              name: input.name,
+              text: input.args,
+            }) as Effect.Effect<void, unknown>
+          ).pipe(Effect.mapError(engineFailed)),
+        ),
+      ),
+    cancelJob: (id, jobId) =>
+      getInfo(id).pipe(
+        Effect.andThen(
+          (client.experimental.job.cancel({ id: jobId }) as Effect.Effect<void, unknown>).pipe(
+            Effect.mapError(engineFailed),
+          ),
+        ),
       ),
     renameSession: (id, title) => update(id, { title }),
     archiveSession: (id, archived) => update(id, { archived }),
@@ -560,13 +695,20 @@ export const makeCodeEngine = (
       Effect.gen(function* () {
         yield* getInfo(input.sessionId)
         yield* ensureModel(input.model)
-        if (input.model !== undefined) {
-          yield* (
-            client.sessions.switchModel({
-              sessionID: input.sessionId,
-              model: { id: input.model, providerID: PROVIDER_ID },
-            }) as Effect.Effect<void, unknown>
-          ).pipe(Effect.mapError(engineFailed))
+        if (input.model !== undefined || input.variant !== undefined) {
+          const current = input.model ?? (yield* getInfo(input.sessionId)).model?.id
+          if (current !== undefined) {
+            yield* (
+              client.sessions.switchModel({
+                sessionID: input.sessionId,
+                model: {
+                  id: current,
+                  providerID: PROVIDER_ID,
+                  ...(input.variant === undefined ? {} : { variant: input.variant }),
+                },
+              }) as Effect.Effect<void, unknown>
+            ).pipe(Effect.mapError(engineFailed))
+          }
         }
         if (input.agent !== undefined) {
           yield* (
