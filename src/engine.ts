@@ -338,6 +338,8 @@ export interface SessionMapper {
   readonly status: () => Status
   /** Replaces the open permission asks (after a resubscription, from the engine's own list). */
   readonly resetPermissions: (asks: ReadonlyArray<PermissionAsk>) => void
+  /** Forgets every open ask (the session was deleted or archived): the live envelopes that resolve them. */
+  readonly dropAsks: (now: number) => ReadonlyArray<CodeEnvelope>
 }
 
 export interface CodeEngineShape {
@@ -545,6 +547,7 @@ export const makeCodeEngine = (
           mapper.open.permissions.clear()
           for (const ask of asks) mapper.open.permissions.set(ask.requestId, ask)
         },
+        dropAsks: (now) => mapper.dropAsks(now),
       }
     },
     createSession: (input) =>

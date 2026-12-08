@@ -14,7 +14,8 @@
  * A session's mapper is made the first time anything concerns it and is seeded from its whole durable log, so its head,
  * usage and status are right even for a session from before this process. When the engine drops the reader (its bus
  * queue overflowed), the hub subscribes again, catches every mapper up from the durable log and takes the open
- * permission asks from the engine's own list.
+ * permission asks from the engine's own list. A deleted or archived session's asks are dropped (`dropAsks`): the engine
+ * may forget them without a word, and a stale ask would stay in `AsksPending` and the replica until a restart.
  */
 import { Deferred, Effect, Exit, PubSub, type Scope, Semaphore, Stream } from "effect"
 import type { CodeEngineShape, SessionMapper } from "../engine.ts"
@@ -36,6 +37,11 @@ export interface SessionHub {
   readonly known: (sessionId: string) => SessionMapper | undefined
   /** Every mapper this process holds. */
   readonly all: () => ReadonlyArray<readonly [string, SessionMapper]>
+  /**
+   * Forgets a session's open asks and publishes the live `PermissionResolved`/`FormResolved` that close them, for its
+   * subscribers and the replica (after the session was deleted or archived). A session this process never saw has none.
+   */
+  readonly dropAsks: (sessionId: string) => Effect.Effect<void>
   /**
    * Every session's envelopes from now on, durable and live, as the hub publishes them (no replay, no `Synced`): the
    * subscription starts when this runs, the stream reads it (the Zero replica's writer, `zero/ZeroWriter.ts`).
@@ -168,6 +174,10 @@ export const makeSessionHub = Effect.fnUntraced(function* (engine: CodeEngineSha
     mapper: (sessionId) => lock.withPermit(ensure(sessionId)),
     known: (sessionId) => mappers.get(sessionId),
     all: () => [...mappers.entries()],
+    dropAsks: (sessionId) =>
+      lock
+        .withPermit(Effect.suspend(() => Effect.forEach(mappers.get(sessionId)?.dropAsks(Date.now()) ?? [], publish)))
+        .pipe(Effect.asVoid),
     subscribe: PubSub.subscribe(pubsub).pipe(
       Effect.map((subscription) => Stream.fromSubscription(subscription).pipe(Stream.map((item) => item.envelope))),
     ),

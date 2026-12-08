@@ -6,7 +6,8 @@
  *
  * - Sessions: list, create (inside the allowed roots), rename, archive, mode, prompt (idempotent by
  *   `clientMessageId`), stop, cancel a queued message, and the event stream (`Sessions.ts`).
- * - Asks: permission replies (`once`/`reject`, checked against `shownHash`) and forms (`Asks.ts`).
+ * - Asks: permission replies (`once`/`reject`, checked against `shownHash`) and forms (`Asks.ts`); a session deleted or
+ *   archived (alone or with its workspace) has its asks closed (`closeAsks`), in the hub and the replica.
  * - Workspace: `FsList`/`FsRead`/`FsFind` and `VcsStatus`/`VcsDiff`, inside the machine's roots only
  *   (`Workspace.ts`), else `PathRefused`.
  * - Session history (`session.v2`): delete, fork, revert/unrevert, commands, attachments (`Files.ts`).
@@ -34,7 +35,7 @@ import {
   TerminalOff,
 } from "../protocol/contract/CodeRpcs.ts"
 import type { AdmittedConnection } from "../relay/Admission.ts"
-import { dismissForm, pendingAsks, replyForm, replyPermission } from "./Asks.ts"
+import { closeAsks, dismissForm, pendingAsks, replyForm, replyPermission } from "./Asks.ts"
 import { makeSessionHub, type SessionHub } from "./Sessions.ts"
 import { makeAttachments, makeFiles } from "./Files.ts"
 import * as Git from "./Git.ts"
@@ -58,6 +59,8 @@ export interface CodeServerOptions {
   readonly capabilities?: (() => ReadonlyArray<string>) | undefined
   /** Hears a session's title, mode or archived flag changed by an RPC (the Code replica reads it again). */
   readonly onSessionChanged?: ((sessionId: string) => Effect.Effect<void>) | undefined
+  /** Hears a deleted or archived session's asks were closed (the Code replica deletes its rows). */
+  readonly onAsksDropped?: ((sessionId: string) => Effect.Effect<void>) | undefined
 }
 
 /** Sessions per `SessionsList` page when the client names no limit, and at most. */
@@ -117,7 +120,18 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
   yield* Effect.addFinalizer(() => Effect.sync(() => terminals.closeAll()))
   // `~/.impact` (worktrees, attachments) under the first root: the home directory unless the machine says otherwise
   const home = options.roots[0] ?? homedir()
-  const projects = makeProjects({ state, workspace, engine, terminals, terminalEnabled, home })
+  /** A deleted or archived session's asks: closed in the engine and the hub, their rows deleted from the replica. */
+  const closeSessionAsks = (sessionId: string) =>
+    closeAsks(engine, hub, sessionId).pipe(Effect.andThen(options.onAsksDropped?.(sessionId) ?? Effect.void))
+  const projects = makeProjects({
+    state,
+    workspace,
+    engine,
+    terminals,
+    terminalEnabled,
+    home,
+    onSessionArchived: closeSessionAsks,
+  })
   const files = makeFiles(workspace)
   const attachments = makeAttachments(workspace, path.join(home, ".impact", "attachments"))
   // workspaces' branches (and worktrees made outside the daemon), for the replicated rows
@@ -207,7 +221,10 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
     SessionRename: ({ sessionId, title }) =>
       engine.renameSession(sessionId, title).pipe(Effect.tap(changed(sessionId))),
     SessionArchive: ({ sessionId, archived }) =>
-      engine.archiveSession(sessionId, archived).pipe(Effect.tap(changed(sessionId))),
+      engine.archiveSession(sessionId, archived).pipe(
+        Effect.tap(changed(sessionId)),
+        Effect.tap(() => (archived ? closeSessionAsks(sessionId) : Effect.void)),
+      ),
     SessionSetMode: ({ sessionId, mode }) => engine.setMode(sessionId, mode).pipe(Effect.tap(changed(sessionId))),
     SessionPrompt: ({ sessionId, clientMessageId, text, files, delivery, model, agent, variant }) =>
       Effect.gen(function* () {
@@ -278,7 +295,8 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
     FsDelete: ({ directory, path }) => files.remove(directory, path),
     FsWrite: ({ directory, path, text, expectedHash }) => files.write(directory, path, text, expectedHash),
     FsWatch: ({ directory, path }) => files.watch(directory, path),
-    SessionDelete: ({ sessionId }) => engine.deleteSession(sessionId),
+    SessionDelete: ({ sessionId }) =>
+      engine.deleteSession(sessionId).pipe(Effect.tap(() => closeSessionAsks(sessionId))),
     SessionFork: ({ sessionId, messageId, directory }) =>
       Effect.gen(function* () {
         const target = directory === undefined ? undefined : yield* workspace.projectDirectory(directory)

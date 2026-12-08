@@ -46,6 +46,8 @@ export interface ZeroHost {
   readonly serve: (connection: AdmittedConnection) => Effect.Effect<void, never, Scope.Scope>
   /** Reads a session's title, mode and archived flag again (after an RPC changed one). */
   readonly touch: (sessionId: string) => Effect.Effect<void>
+  /** Deletes a session's ask rows (after it was deleted or archived). */
+  readonly dropAsks: (sessionId: string) => Effect.Effect<void>
   /** The replica's store, for the machine's registries (projects, worktrees, terminals); null while off. */
   readonly store: CodeStore | null
 }
@@ -55,6 +57,7 @@ const OFF: ZeroHost = {
   capabilities: [],
   serve: (connection) => serveZeroBridge(connection, () => null),
   touch: () => Effect.void,
+  dropAsks: () => Effect.void,
   store: null,
 }
 
@@ -154,6 +157,7 @@ export const startZeroHost = Effect.fnUntraced(function* (
     capabilities: [Capability.zero],
     serve: (connection) => serveZeroBridge(connection, () => syncSocket),
     touch: writer.touch,
+    dropAsks: writer.dropAsks,
     store,
   }
 })

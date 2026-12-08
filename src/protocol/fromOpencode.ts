@@ -380,6 +380,23 @@ export class Mapper {
     }
   }
 
+  /**
+   * Closes every open ask without the engine (the session was deleted or archived, and the engine dropped its asks
+   * or never said so): the live `PermissionResolved` (`cancelled`) and `FormResolved` (`dismissed`) that say it.
+   */
+  dropAsks(now: number): Array<CodeEnvelope> {
+    const o = this.open
+    const events: Array<CodeEvent> = [
+      ...[...o.permissions.keys()].map(
+        (requestId) => ({ _tag: "PermissionResolved", requestId, decision: "cancelled" }) as CodeEvent,
+      ),
+      ...[...o.forms.keys()].map((formId) => ({ _tag: "FormResolved", formId, outcome: "dismissed" }) as CodeEvent),
+    ]
+    o.permissions.clear()
+    o.forms.clear()
+    return events.map((event) => this.wrap({ type: "impactd.asks.dropped", created: now }, event, now, true))
+  }
+
   private track(ev: any, now: number) {
     const o = this.open
     const key = (k: string, m: string, p: number | string) => `${k}:${m}:${p}`

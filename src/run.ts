@@ -276,6 +276,7 @@ export const runDaemon = Effect.fn("runDaemon")(function* (options: RunOptions) 
       dataDir: options.dataDir,
       capabilities: () => zero?.capabilities ?? [],
       onSessionChanged: (sessionId) => zero?.touch(sessionId) ?? Effect.void,
+      onAsksDropped: (sessionId) => zero?.dropAsks(sessionId) ?? Effect.void,
     })
     const zeroHost = yield* startZeroHost({
       enabled: options.zero ?? true,

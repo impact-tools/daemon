@@ -2,10 +2,11 @@
  * A smoke of each workspace RPC of 0.2.0 over the real channel (`code-client.ts`) against the booted engine
  * (`code-harness.ts`): projects and `impact.json`, worktrees (create, archive, unarchive), git with a local bare
  * remote (commit, push, pull, diff, discard, merges), files (write with a stale hash, watch), terminals (bytes and
- * exit), session history (fork, revert, delete), commands, attachments and the machine's settings.
+ * exit), session history (fork, revert, delete; a deleted or archived session's asks closed, in `AsksPending` and the
+ * replica's rows), commands, attachments and the machine's settings.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { Effect, Exit, Stream } from "effect"
+import { Effect, Exit, Scope, Stream } from "effect"
 import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -13,6 +14,8 @@ import path from "node:path"
 import { generateKeyPair } from "../src/channel/index.ts"
 import type { SessionId } from "../src/protocol/contract/CodeEvent.ts"
 import { capabilities } from "../src/server/CodeServer.ts"
+import { type CodeStore, openCodeStore } from "../src/storage/CodeStore.ts"
+import { startZeroWriter, type ZeroWriter } from "../src/zero/ZeroWriter.ts"
 import { type Connected, connect } from "./code-client.ts"
 import { type Booted, boot, until } from "./code-harness.ts"
 import { startMockV1 } from "./mock-v1.ts"
@@ -49,6 +52,10 @@ const git = (cwd: string, ...args: Array<string>) =>
 describe("workspace RPCs", () => {
   let booted: Booted
   let ref: Connected
+  // the Code replica's writer, as `impactd run` wires it (its store only: no zero-cache)
+  const replicaScope = Effect.runSync(Scope.make())
+  let store: CodeStore
+  let writer: ZeroWriter | undefined
 
   beforeAll(async () => {
     mkdirSync(project, { recursive: true })
@@ -61,11 +68,29 @@ describe("workspace RPCs", () => {
     git(project, "commit", "-q", "-m", "first")
     git(project, "remote", "add", "origin", remote)
     git(project, "push", "-q", "-u", "origin", "main")
-    booted = await boot({ dataDir, roots: [home], inferenceBaseUrl: v1.url, key: KEY })
+    booted = await boot({
+      dataDir,
+      roots: [home],
+      inferenceBaseUrl: v1.url,
+      key: KEY,
+      onAsksDropped: (sessionId) => writer?.dropAsks(sessionId) ?? Effect.void,
+    })
+    store = openCodeStore(path.join(root, "replica"))
+    writer = await run(
+      startZeroWriter({
+        engine: booted.engine,
+        hub: booted.server.hub,
+        store,
+        allows: booted.server.workspace.allows,
+        state: booted.server.state,
+      }).pipe(Scope.provide(replicaScope)),
+    )
     ref = await connect(booted.server, generateKeyPair())
   }, 60_000)
   afterAll(async () => {
     await ref?.close()
+    await run(Scope.close(replicaScope, Exit.void))
+    store?.close()
     await booted?.close()
     v1.stop()
     rmSync(root, { recursive: true, force: true })
@@ -305,6 +330,22 @@ describe("workspace RPCs", () => {
     expect(failure(await runExit(ref.client.SessionDelete({ sessionId: forked.id as SessionId })))._tag).toBe(
       "SessionNotFound",
     )
+    // A session waiting for a permission, deleted or archived: its ask leaves AsksPending, the engine and the replica.
+    for (const close of ["delete", "archive"] as const) {
+      const asking = await run(ref.client.SessionsCreate({ directory: worktree, title: `asking, ${close}` }))
+      await run(ref.client.SessionPrompt({ sessionId: asking.id, clientMessageId: close, text: "[S-shell] do it" }))
+      await until("the ask's row", () => store.where("ask", "sessionId", asking.id).length === 1)
+      const requestId = store.where("ask", "sessionId", asking.id)[0]!["id"] as string
+      expect((await run(ref.client.AsksPending())).permissions.map((ask): string => ask.requestId)).toContain(requestId)
+      if (close === "delete") await run(ref.client.SessionDelete({ sessionId: asking.id }))
+      else await run(ref.client.SessionArchive({ sessionId: asking.id, archived: true }))
+      expect((await run(ref.client.AsksPending())).permissions.map((ask): string => ask.requestId)).not.toContain(
+        requestId,
+      )
+      expect(store.where("ask", "sessionId", asking.id)).toEqual([])
+      const engineAsks = await run(booted.engine.pendingPermissions(worktree))
+      expect(engineAsks.map((open): string => open.ask.requestId)).not.toContain(requestId)
+    }
     expect(Array.isArray(await run(ref.client.CommandsList({ directory: worktree })))).toBe(true)
     const put = await run(
       ref.client.AttachmentPut({ name: "../a b.txt", mime: "text/plain", bytes: new TextEncoder().encode("ab") }),

@@ -2,7 +2,7 @@
  * Projects and workspaces (`projects.v1`): the registry of the user's projects on this machine, each project's local
  * checkout as a workspace, and the git worktrees the daemon makes for it under the worktrees folder
  * (`MachineConfig.worktreesRoot`, by default `~/.impact/worktrees/<project>/<slug>`, which must lie inside the roots).
- * Archiving a worktree archives its sessions, closes its terminals, runs the teardown of `impact.json` and removes the
+ * Archiving a worktree archives its sessions (and closes their asks), closes its terminals, runs the teardown of `impact.json` and removes the
  * folder (the branch stays); unarchiving makes the folder again on that branch. The rows live in `State.ts`.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
@@ -194,6 +194,8 @@ export const makeProjects = (options: {
   readonly terminalEnabled: () => boolean
   /** where `.impact/worktrees` goes by default */
   readonly home?: string | undefined
+  /** Closes the open asks of a session the workspace's archive archived (`Asks.ts`'s `closeAsks`). */
+  readonly onSessionArchived?: ((sessionId: string) => Effect.Effect<void>) | undefined
 }): Projects => {
   const { state, workspace, engine, terminals } = options
   const findProject = (id: string) =>
@@ -244,13 +246,21 @@ export const makeProjects = (options: {
     return record
   })
 
-  /** Sessions in `directory`, archived or brought back. */
+  /** Sessions in `directory`, archived (their asks closed) or brought back. */
   const archiveSessions = (directory: string, archived: boolean) =>
     engine.listSessions({ directory, limit: 200, archived: !archived }).pipe(
       Effect.flatMap((page) =>
-        Effect.forEach(page.items, (session) => engine.archiveSession(session.id, archived).pipe(Effect.ignore), {
-          discard: true,
-        }),
+        Effect.forEach(
+          page.items,
+          (session) =>
+            engine
+              .archiveSession(session.id, archived)
+              .pipe(
+                Effect.andThen(archived ? (options.onSessionArchived?.(session.id) ?? Effect.void) : Effect.void),
+                Effect.ignore,
+              ),
+          { discard: true },
+        ),
       ),
       Effect.ignore,
     )

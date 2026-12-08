@@ -73,6 +73,8 @@ export interface ZeroWriterOptions {
 export interface ZeroWriter {
   /** Reads a session's title, mode and archived flag from the engine again (after an RPC changed one). */
   readonly touch: (sessionId: string) => Effect.Effect<void>
+  /** Deletes a session's ask rows (it was deleted or archived) and recounts their workspaces. */
+  readonly dropAsks: (sessionId: string) => Effect.Effect<void>
 }
 
 const STATUS_RANK: Record<WorkspaceStatus, number> = { waiting: 3, working: 2, failed: 1, idle: 0 }
@@ -461,6 +463,15 @@ export const startZeroWriter = Effect.fnUntraced(function* (
           if (options.allows(session.directory)) store.transaction(() => ensureSession(session))
         }),
         Effect.ignore,
+      ),
+    dropAsks: (sessionId) =>
+      Effect.sync(() =>
+        store.transaction(() => {
+          const asks = store.where("ask", "sessionId", sessionId)
+          for (const ask of asks) store.remove("ask", ask["id"] as string)
+          for (const workspaceId of new Set(asks.map((ask) => ask["workspaceId"] as string)))
+            if (store.get("workspace", workspaceId) !== undefined) recountWorkspace(workspaceId)
+        }),
       ),
   }
 })

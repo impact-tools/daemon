@@ -9,7 +9,7 @@ import { makeEgress, userAgent } from "../src/egress.ts"
 import { ENGINE, Engine, type CodeEngineShape } from "../src/engine.ts"
 import type { CodeEnvelope } from "../src/protocol/contract/CodeEvent.ts"
 import { makeModelCatalog, type ModelCatalog } from "../src/models.ts"
-import { type CodeServer, makeCodeServer } from "../src/server/CodeServer.ts"
+import { type CodeServer, type CodeServerOptions, makeCodeServer } from "../src/server/CodeServer.ts"
 import type { CodeClient } from "./code-client.ts"
 
 export const MODEL = "mock-coder"
@@ -30,6 +30,8 @@ export const boot = async (options: {
   readonly key: string
   /** Reads the mock's `/v1/models` first and offers its models with tools, as `impactd run` does. */
   readonly catalog?: boolean
+  /** The server's hook for a deleted or archived session's closed asks (the replica's writer, in `run.ts`). */
+  readonly onAsksDropped?: CodeServerOptions["onAsksDropped"]
 }): Promise<Booted> => {
   const scope = Effect.runSync(Scope.make())
   const callTag = crypto.randomUUID()
@@ -61,6 +63,7 @@ export const boot = async (options: {
       daemonVersion: pkg.version,
       roots: options.roots,
       dataDir: options.dataDir,
+      onAsksDropped: options.onAsksDropped,
     })
     return { engine, server }
   })
