@@ -28,7 +28,7 @@ browser (impact-relay.com/code) ──WSS──▶ relay (Cloudflare Worker + Du
 
 ## Status
 
-0.3.0. What works and is tested:
+0.4.0. What works and is tested:
 
 - `impactd login` (device flow as client `impact-daemon`, or a join token typed at a prompt) and the credentials file
   `~/.impactd/machine.json` (0600; a corrupted one stops the daemon with exit code 78).
@@ -42,6 +42,9 @@ browser (impact-relay.com/code) ──WSS──▶ relay (Cloudflare Worker + Du
   discard, merges) and PRs through the machine's `gh`; file create/rename/delete/write (with a version check) and
   watch; terminals (a PTY per terminal, output through `TerminalAttach`, off with `MachineConfig.terminalEnabled`);
   the agent's plan, background jobs and context window as events. State in `~/.impactd/code/state.json`.
+- The machine's Code settings (0.4.0): `appendSystemPrompt` reaches every session's next turn as instructions (the
+  engine's global `AGENTS.md` in `~/.impactd/config`), and `autoArchiveMerged` archives a clean worktree once its branch
+  is merged into the project's base (found in the 15 s re-read of the workspaces' branches).
 - Every model of Impact's catalogue with tools (`GET /v1/models` with the machine key, read at start, every 6 h and
   when a client names a model the list lacks): the web's model picker works for all of them.
 - Keep-awake (`--keep-awake busy|always|off`, default `busy`: only while a turn runs) and the log file
