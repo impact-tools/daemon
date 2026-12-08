@@ -53,7 +53,9 @@ jobs:
       - name: Install
         run: bun install --frozen-lockfile --os='*' --cpu='*'
       - name: Zero native
-        run: ZIG="$(scripts/install-zig.sh "$RUNNER_TEMP")" bun run build:zero-native --all
+        run: |
+          zig="$(scripts/install-zig.sh "$RUNNER_TEMP")"
+          ZIG="$zig" bun run build:zero-native --all
       - name: Typecheck
         run: bun run typecheck
       - name: Test

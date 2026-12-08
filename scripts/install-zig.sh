@@ -13,7 +13,15 @@ name="zig-$arch-linux-$version"
 if [ ! -x "$dir/$name/zig" ]; then
   curl -sSfL --retry 3 -o "$dir/$name.tar.xz" "https://ziglang.org/download/$version/$name.tar.xz"
   echo "$sha  $dir/$name.tar.xz" | sha256sum -c - >&2
-  tar -xJf "$dir/$name.tar.xz" -C "$dir"
+  # Python's lzma, not tar -J: the CI runners have no xz (the archive is checked above; older Pythons lack `filter`).
+  python3 -I -c '
+import sys, tarfile
+archive = tarfile.open(sys.argv[1], "r:xz")
+try:
+    archive.extractall(sys.argv[2], filter="data")
+except TypeError:
+    archive.extractall(sys.argv[2])
+' "$dir/$name.tar.xz" "$dir"
   rm "$dir/$name.tar.xz"
 fi
 echo "$dir/$name/zig"

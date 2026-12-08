@@ -89,7 +89,7 @@ const hostTarget = (): ZeroTarget | undefined => {
   return name in ZERO_TARGETS ? (name as ZeroTarget) : undefined
 }
 
-const zigBinary = () => process.env.ZIG ?? (Bun.which("zig") ? "zig" : undefined)
+const zigBinary = () => process.env["ZIG"] || (Bun.which("zig") ? "zig" : undefined)
 
 /**
  * The compile command for `target`: `zig cc` for the target when zig is there (CI and releases: Linux builds then need
