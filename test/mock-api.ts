@@ -44,6 +44,8 @@ export interface MockMachine {
   tokenHash: string | null
   revoked: boolean
   versions: { daemon: string; engine: string } | null
+  /** What the daemon last reported to `MachinesHostToken`. */
+  capabilities: ReadonlyArray<string> | null
 }
 
 export interface MockApiOptions {
@@ -151,6 +153,7 @@ export const startMockApi = async (options: MockApiOptions = {}) => {
           tokenHash: sha256(token),
           revoked: false,
           versions: null,
+          capabilities: null,
         }
         machines.set(machine.id, machine)
         return { machineId: machine.id, machineToken: Redacted.make(token), name: machine.name }
@@ -159,6 +162,7 @@ export const startMockApi = async (options: MockApiOptions = {}) => {
       Effect.gen(function* () {
         const machine = yield* machineOf(yield* MachineCaller)
         machine.versions = { daemon: payload.daemonVersion, engine: payload.engineVersion }
+        machine.capabilities = payload.capabilities
         const hostJwt = yield* Effect.promise(() =>
           signHostTicket(signingKey, {
             sub: machine.userId,

@@ -28,7 +28,7 @@ browser (impact-relay.com/code) ──WSS──▶ relay (Cloudflare Worker + Du
 
 ## Status
 
-0.2.0. What works and is tested:
+0.3.0. What works and is tested:
 
 - `impactd login` (device flow as client `impact-daemon`, or a join token typed at a prompt) and the credentials file
   `~/.impactd/machine.json` (0600; a corrupted one stops the daemon with exit code 78).

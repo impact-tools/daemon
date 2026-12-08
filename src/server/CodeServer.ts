@@ -101,6 +101,8 @@ export interface CodeServer {
   readonly workspace: Workspace
   /** Projects, workspaces, settings and terminals: what the replication to the web mirrors (`state.subscribe`). */
   readonly state: CodeState
+  /** What `Info` announces right now: the one list the API is told too (`hostGrants` in `run.ts`). */
+  readonly announced: () => ReadonlyArray<string>
 }
 
 /** Builds the server (and its session hub, whose reader runs with the scope). */
@@ -110,6 +112,7 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
   const workspace = makeWorkspace({ roots: options.roots, hidden: [options.dataDir] })
   const state = options.state ?? openCodeState(options.dataDir)
   const terminalEnabled = () => state.config().terminalEnabled !== false
+  const announced = () => [...capabilities(terminalEnabled()), ...(options.capabilities?.() ?? [])]
   const terminals = makeTerminals(state, terminalEnabled)
   yield* Effect.addFinalizer(() => Effect.sync(() => terminals.closeAll()))
   // `~/.impact` (worktrees, attachments) under the first root: the home directory unless the machine says otherwise
@@ -163,7 +166,7 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
         return {
           daemonVersion: options.daemonVersion,
           engine: { name: engine.name, version: engine.version },
-          capabilities: [...capabilities(terminalEnabled()), ...(options.capabilities?.() ?? [])],
+          capabilities: announced(),
           projects: [
             ...state.projects().map(toProjectRow),
             ...directories
@@ -400,5 +403,5 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
       Effect.andThen(Effect.never),
     )
 
-  return { serve, hub, workspace, state } satisfies CodeServer
+  return { serve, hub, workspace, state, announced } satisfies CodeServer
 })

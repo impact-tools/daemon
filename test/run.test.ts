@@ -107,6 +107,8 @@ describe("impactd run", () => {
         (client) => client.Info(),
       )
       expect(succeeded(info)?.capabilities).toEqual([...capabilities(true), Capability.zero])
+      // The API is told exactly what Info announces.
+      expect(api.machines.get(machine.machineId)?.capabilities).toEqual(succeeded(info)?.capabilities)
 
       // Impact's models with tools are offered (not the image model), and keep-awake holds only during a turn.
       expect(report.models).toBe(2)

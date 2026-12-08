@@ -21,7 +21,6 @@ import { type EgressRecord, makeEgress, userAgent } from "./egress.ts"
 import { Engine, ENGINE } from "./engine.ts"
 import { type KeepAwakeMode, makeKeepAwake, platformInhibitor } from "./keepawake.ts"
 import { makeModelCatalog, REFRESH_EVERY } from "./models.ts"
-import { MVP_CAPABILITIES } from "./protocol/contract/Capabilities.ts"
 import { makeCodeServer } from "./server/CodeServer.ts"
 import { startZeroHost, type ZeroHost, type ZeroState } from "./zero/ZeroHost.ts"
 import { type KeyHolder, refuseKeyInEnvironment, renewableKey } from "./key.ts"
@@ -112,7 +111,10 @@ export const machineInference = Effect.fnUntraced(function* (
   return { holder, baseUrl: initial.baseUrl }
 })
 
-/** Fresh relay grants of a registered machine (`MachinesHostToken`), checked (`toGrant`). */
+/**
+ * Fresh relay grants of a registered machine (`MachinesHostToken`), checked (`toGrant`). `capabilities` is what
+ * `Info` announces (`CodeServer.announced`), read at each grant, so the API records the same list a browser sees.
+ */
 export const hostGrants = (
   api: MachineApiShape,
   machine: Machine,
@@ -122,7 +124,7 @@ export const hostGrants = (
     api.hostToken(machineAuth(machine), {
       daemonVersion: pkg.version,
       engineVersion: ENGINE.version,
-      capabilities: [...MVP_CAPABILITIES, ...capabilities()],
+      capabilities: [...capabilities()],
     }),
   ).pipe(
     Effect.mapError((error): LoginRequired | GrantUnavailable =>
@@ -301,7 +303,7 @@ export const runDaemon = Effect.fn("runDaemon")(function* (options: RunOptions) 
       ).pipe(Effect.repeat(Schedule.spaced(BUSY_POLL)), Effect.forkScoped)
     }
 
-    const fetchGrant = hostGrants(api, machine, () => zeroHost.capabilities)
+    const fetchGrant = hostGrants(api, machine, server.announced)
     const connector = yield* makeConnector({
       machineId: machine.machineId,
       keyPair: machine.keyPair,
