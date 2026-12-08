@@ -1,4 +1,4 @@
-impact-relay 8c9379818638ab45754e050c0c8bbcae7998be5e
+impact-relay e1dd297098a1b409876b2b4aff185119c7793d02
 
 Copied byte for byte from the impact-relay monorepo by `bun run contract:sync` (scripts/sync-contract.ts):
   packages/public-schemas/src/code -> src/protocol/contract

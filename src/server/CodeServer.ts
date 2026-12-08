@@ -12,7 +12,7 @@
  * - Terminal: off on every machine in the MVP (`TerminalOff`), and `terminal.v1` is not announced.
  * - `Info` announces what this daemon serves (`MVP_CAPABILITIES`).
  */
-import { Effect, Layer, type Scope } from "effect"
+import { Effect, Layer, type Scope, Stream } from "effect"
 import { RpcServer } from "effect/rpc"
 import { createHash } from "node:crypto"
 import { CodeRpcSerialization, layerServerProtocol } from "../channel/effect.ts"
@@ -22,6 +22,7 @@ import type { SessionId } from "../protocol/contract/CodeEvent.ts"
 import {
   CodeRpcs,
   EngineFailed,
+  NotSupported,
   PathRefused,
   type PermissionMode,
   type SessionSummary,
@@ -50,6 +51,8 @@ export const MAX_PAGE = 200
 const PROJECT_SCAN = 200
 
 const TERMINAL_OFF = "the terminal is off on this machine"
+const NOT_SUPPORTED = "this impactd does not serve it yet"
+const notSupported = () => Effect.fail(new NotSupported({ message: NOT_SUPPORTED }))
 
 /**
  * The engine's id for a client's message: opencode's message ids start with `msg_`, so a client id becomes
@@ -185,6 +188,48 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
     TerminalWrite: () => Effect.fail(new TerminalOff({ message: TERMINAL_OFF })),
     TerminalResize: () => Effect.fail(new TerminalOff({ message: TERMINAL_OFF })),
     TerminalClose: () => Effect.fail(new TerminalOff({ message: TERMINAL_OFF })),
+    TerminalAttach: () => Stream.fail(new TerminalOff({ message: TERMINAL_OFF })),
+    TerminalRename: () => Effect.fail(new TerminalOff({ message: TERMINAL_OFF })),
+    FsWatch: () => Stream.fail(new NotSupported({ message: NOT_SUPPORTED })),
+    SessionDelete: notSupported,
+    SessionFork: notSupported,
+    SessionRevert: notSupported,
+    SessionUnrevert: notSupported,
+    CommandsList: notSupported,
+    SessionCommand: notSupported,
+    AttachmentPut: notSupported,
+    JobCancel: notSupported,
+    FsCreate: notSupported,
+    FsRename: notSupported,
+    FsDelete: notSupported,
+    FsWrite: notSupported,
+    ProjectAdd: notSupported,
+    ProjectRemove: notSupported,
+    ProjectRename: notSupported,
+    ProjectSettingsSet: notSupported,
+    ProjectConfigRead: notSupported,
+    ProjectConfigWrite: notSupported,
+    WorkspaceCreate: notSupported,
+    WorkspaceUpdate: notSupported,
+    WorkspaceArchiveRisk: notSupported,
+    WorkspaceArchive: notSupported,
+    WorkspaceUnarchive: notSupported,
+    MachineConfigGet: notSupported,
+    MachineConfigSet: notSupported,
+    GitBranches: notSupported,
+    GitDiff: notSupported,
+    GitCommits: notSupported,
+    GitCommitDiff: notSupported,
+    GitDiscard: notSupported,
+    GitCommit: notSupported,
+    GitPush: notSupported,
+    GitPull: notSupported,
+    GitMerge: notSupported,
+    GitMergeFromBase: notSupported,
+    GitSwitchBranch: notSupported,
+    PrCreate: notSupported,
+    PrStatus: notSupported,
+    PrMerge: notSupported,
   })
 
   const handlersLayer = CodeRpcs.toLayer(handlers)

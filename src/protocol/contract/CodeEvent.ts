@@ -127,6 +127,39 @@ export const Status = Schema.TaggedUnion({
 });
 export type Status = typeof Status.Type;
 
+/**
+ * One item of the agent's working plan (opencode's `todowrite`). `status` is `pending`, `in_progress`, `completed` or
+ * `cancelled` today; a reader shows any other value as it is.
+ */
+export const Todo = Schema.Struct({ content: Schema.String, status: Schema.String });
+export type Todo = typeof Todo.Type;
+
+/**
+ * Work a session runs in the background (a shell, a subagent): `kind` is `shell`, `subagent`, … and `status` is
+ * `running`, `completed`, `error` or `cancelled` today; a reader shows other values as they are.
+ */
+export const Job = Schema.Struct({
+  id: Schema.String,
+  kind: Schema.String,
+  status: Schema.String,
+  title: Schema.optional(Schema.String),
+  startedAt: Schema.Finite,
+  endedAt: Schema.optional(Schema.Finite),
+  /** a shell job's command */
+  command: Schema.optional(Schema.String),
+  /** a subagent job's session (open its `SessionEvents` to follow it) */
+  childId: Schema.optional(SessionId),
+});
+export type Job = typeof Job.Type;
+
+/** How full the model's context window is: `tokens` the last step sent and kept, `limit` the model's window. */
+export const ContextWindow = Schema.Struct({
+  tokens: Schema.Int,
+  limit: Schema.optional(Schema.Int),
+  model: Schema.optional(Schema.String),
+});
+export type ContextWindow = typeof ContextWindow.Type;
+
 export const CodeEvent = Schema.TaggedUnion({
   // --- session lifecycle (durable)
   SessionCreated: {
@@ -225,7 +258,14 @@ export const CodeEvent = Schema.TaggedUnion({
   // --- compaction and revert (durable)
   CompactionStarted: {},
   CompactionEnded: { ok: Schema.Boolean },
-  RevertChanged: { state: Schema.Literals(["staged", "cleared", "committed"]) },
+  /** `messageId`: the message the session was rewound to (staged), absent on older daemons */
+  RevertChanged: { state: Schema.Literals(["staged", "cleared", "committed"]), messageId: Schema.optional(MessageId) },
+
+  // --- the agent's plan, background work and context window (live; the latest of each is in `Synced`)
+  /** the whole list, replacing the previous one */
+  TodosUpdated: { todos: Schema.Array(Todo) },
+  JobUpdated: { job: Job },
+  ContextUsage: { context: ContextWindow },
 
   // --- stream control
   /** end of replay: everything after is live; `open` restores streaming parts and asks */
@@ -236,6 +276,14 @@ export const CodeEvent = Schema.TaggedUnion({
     forms: Schema.Array(FormAsk),
     status: Status,
     usage: Schema.NullOr(Schema.Struct({ cost: Schema.Finite, tokens: Tokens })),
+    /** the latest `TodosUpdated` (absent from older daemons, or before the agent made a plan) */
+    todos: Schema.optional(Schema.Array(Todo)),
+    /** background jobs still running */
+    jobs: Schema.optional(Schema.Array(Job)),
+    /** the latest `ContextUsage` */
+    context: Schema.optional(ContextWindow),
+    /** the message the session is rewound to, while a revert is staged */
+    revertedTo: Schema.optional(MessageId),
   },
   /** the client's cursor is ahead of the daemon's store (store reset or another machine): drop state, rejoin from null */
   Reset: { head: Schema.NullOr(Seq) },

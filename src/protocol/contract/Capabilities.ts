@@ -19,10 +19,25 @@ export const Capability = {
   asks: "asks.v1",
   /** `VcsStatus` and `VcsDiff`: the Changes tab. */
   vcsDiff: "vcs.diff.v1",
-  /** `FsRead` and `FsFind`: the Files tab (after the MVP). */
+  /** `FsRead`, `FsFind`, `FsCreate`, `FsRename`, `FsDelete`: the Files tab. */
   fs: "fs.v1",
-  /** `Terminal*` and the terminal's binary frames (after the MVP, and only once turned on on the machine). */
+  /** `FsWrite` and `FsWatch`: editing a file. */
+  fsWrite: "fs.write.v1",
+  /** `Terminal*` with the `TerminalAttach` stream; announced only while the machine's terminal is on. */
   terminal: "terminal.v1",
+  /** Projects (`ProjectAdd/Remove/Rename/SettingsSet/ConfigRead/ConfigWrite`) and workspaces (`Workspace*`). */
+  projects: "projects.v1",
+  /**
+   * `SessionDelete`, `SessionFork`, `SessionRevert/Unrevert`, `CommandsList`, `SessionCommand`, `AttachmentPut`, and the
+   * optional `variant` (`SessionsCreate`, `SessionPrompt`) and `archived` filter (`SessionsList`) taking effect.
+   */
+  sessionV2: "session.v2",
+  /** `Git*` and `Pr*` (PRs through the machine's `gh`). */
+  git: "git.v1",
+  /** `JobCancel`, with `JobUpdated` events. */
+  jobs: "jobs.v1",
+  /** `MachineConfigGet/Set`. */
+  config: "config.v1",
 } as const;
 export type Capability = (typeof Capability)[keyof typeof Capability];
 
@@ -54,6 +69,48 @@ export const RPC_CAPABILITY: { readonly [Tag in CodeRpcTag]: Capability } = {
   TerminalWrite: Capability.terminal,
   TerminalResize: Capability.terminal,
   TerminalClose: Capability.terminal,
+  TerminalAttach: Capability.terminal,
+  TerminalRename: Capability.terminal,
+  FsCreate: Capability.fs,
+  FsRename: Capability.fs,
+  FsDelete: Capability.fs,
+  FsWrite: Capability.fsWrite,
+  FsWatch: Capability.fsWrite,
+  ProjectAdd: Capability.projects,
+  ProjectRemove: Capability.projects,
+  ProjectRename: Capability.projects,
+  ProjectSettingsSet: Capability.projects,
+  ProjectConfigRead: Capability.projects,
+  ProjectConfigWrite: Capability.projects,
+  WorkspaceCreate: Capability.projects,
+  WorkspaceUpdate: Capability.projects,
+  WorkspaceArchiveRisk: Capability.projects,
+  WorkspaceArchive: Capability.projects,
+  WorkspaceUnarchive: Capability.projects,
+  SessionDelete: Capability.sessionV2,
+  SessionFork: Capability.sessionV2,
+  SessionRevert: Capability.sessionV2,
+  SessionUnrevert: Capability.sessionV2,
+  CommandsList: Capability.sessionV2,
+  SessionCommand: Capability.sessionV2,
+  AttachmentPut: Capability.sessionV2,
+  JobCancel: Capability.jobs,
+  MachineConfigGet: Capability.config,
+  MachineConfigSet: Capability.config,
+  GitBranches: Capability.git,
+  GitDiff: Capability.git,
+  GitCommits: Capability.git,
+  GitCommitDiff: Capability.git,
+  GitDiscard: Capability.git,
+  GitCommit: Capability.git,
+  GitPush: Capability.git,
+  GitPull: Capability.git,
+  GitMerge: Capability.git,
+  GitMergeFromBase: Capability.git,
+  GitSwitchBranch: Capability.git,
+  PrCreate: Capability.git,
+  PrStatus: Capability.git,
+  PrMerge: Capability.git,
 };
 
 /** Whether a daemon that announced `announced` serves `capability`. */
