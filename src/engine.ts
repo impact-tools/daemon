@@ -1,17 +1,44 @@
 /**
  * The embedded agent engine: opencode 2.4.3 as a library (`@opencode/sdk`, MIT), on this repo's one copy of
- * effect 4.1.7. Nothing outside this file and `protocol/fromOpencode.ts` names opencode, so the engine can be
- * replaced (oh-my-pi, our own loop on effect/ai) without touching the CodeRpcs contract.
+ * effect 4.1.7. Nothing outside this file and `protocol/fromOpencode.ts` names opencode: the rest of the daemon (the
+ * `CodeRpcs` server in `server/`) sees {@link Engine} (`CodeEngineShape`), which speaks the contract's terms, so the engine can be
+ * replaced (oh-my-pi, our own loop on effect/ai) without touching the contract.
  *
  * The config is the "hardened" one of the phase-0 spike (track "egress"): with it and `egress.ts` a session with
- * shell, webfetch, Code Mode and a PTY made 0 outbound connections besides inference.
+ * shell, webfetch, Code Mode and a PTY made 0 outbound connections besides inference. On top of it:
+ *
+ * - Permissions (`impactRules`): Ask by default (reads, searches, questions and the todo list run by themselves;
+ *   shell, edits, subagents and anything outside the session's directory ask), web fetch and search, skills and image
+ *   or video generation unavailable to the model, and the daemon's own state directory (`~/.impactd`, its machine
+ *   token and key pair) denied to every file action and to any shell command naming it. The rules are the session's
+ *   own (`permissions` of the session, which opencode evaluates last and children inherit), so no agent's built-in
+ *   rules can widen them; the config carries the same rules for any session made without them.
+ * - Restart: opencode resumes a turn a previous process left running ("continue from where you left off"), which
+ *   calls the model with nobody present. `stopInterruptedTurns` replaces that sweep: an interrupted turn ends
+ *   `interrupted` with reason `shutdown` and the engine makes no model call until the user writes again.
  */
+import { Bus } from "@opencode/core/bus"
+import { SessionEvent } from "@opencode/core/session/event"
+import { SessionExecution } from "@opencode/core/session/execution"
+import { SessionRestart } from "@opencode/core/session/execution/restart"
+import { SessionStore } from "@opencode/core/session/store"
 import type { AbsolutePath } from "@opencode/schema/schema"
 import { OpenCode } from "@opencode/sdk/effect"
-import { Context, Effect, Layer, Schema } from "effect"
+import { makeGlobalNode } from "@opencode/util/effect/app-node"
+import { Context, DateTime, Effect, Layer, Predicate, Schema, Stream } from "effect"
 import { mkdirSync } from "node:fs"
 import path from "node:path"
 import { CALL_TAG_HEADER, type Egress } from "./egress.ts"
+import type { CodeEnvelope, FormAnswer, FormAsk, PermissionAsk, Status, Tokens } from "./protocol/contract/CodeEvent.ts"
+import {
+  AskGone,
+  type CodeAgent,
+  EngineFailed,
+  type PermissionMode,
+  SessionNotFound,
+  type VcsFile,
+} from "./protocol/contract/CodeRpcs.ts"
+import { Mapper, type OcEvent, permissionAsk, sessionsOf } from "./protocol/fromOpencode.ts"
 
 export const ENGINE = { name: "opencode", version: "2.4.3" } as const
 export const PROVIDER_ID = "impact"
@@ -22,7 +49,7 @@ export interface EngineOptions {
   /** Model id as Impact's /v1 knows it. */
   readonly model: string
   readonly callTag: string
-  /** impactd's own state directory (never opencode's `~/.local/share/opencode`). */
+  /** impactd's own state directory (never opencode's `~/.local/share/opencode`). The agent may never touch it. */
   readonly dataDir: string
   readonly egress: Egress
 }
@@ -35,10 +62,89 @@ export class EngineStartFailed extends Schema.TaggedError<EngineStartFailed>()("
 }) {}
 
 /** opencode's built-in plugins that discover models on a local server (`createLocalProviderPlugin` in its core). */
-export const LOCAL_MODEL_DISCOVERY = ["opencode.provider.lmstudio", "opencode.provider.ollama", "opencode.provider.vllm"] as const
+export const LOCAL_MODEL_DISCOVERY = [
+  "opencode.provider.lmstudio",
+  "opencode.provider.ollama",
+  "opencode.provider.vllm",
+] as const
+
+// --- permissions
+
+/** One opencode permission rule: the last rule matching an action and resource decides. */
+export interface Rule {
+  readonly action: string
+  readonly resource: string
+  readonly effect: "allow" | "ask" | "deny"
+}
+
+/** Tools the model never gets (opencode drops a tool whose action every rule denies): no web, no skills, no media. */
+export const UNAVAILABLE_TOOLS = ["webfetch", "websearch", "skill", "generate_image", "generate_video"] as const
+
+/** opencode's rules match with `\` read as `/`. */
+const slashes = (value: string) => value.replaceAll("\\", "/")
+
+/**
+ * The rules that keep the agent out of `protectedDir` (the daemon's state directory), from the point of view of a
+ * session working in `directory`: opencode names a file inside the session's directory by its relative path and any
+ * other by its absolute one, so both forms are denied. A shell command that names the directory is denied too; that
+ * is a best effort (a command can build the path), the file rules are the boundary.
+ */
+export const protectRules = (protectedDir: string, directory?: string): Array<Rule> => {
+  const absolute = slashes(path.resolve(protectedDir))
+  const names = [absolute]
+  if (directory !== undefined) {
+    const relative = slashes(path.relative(path.resolve(directory), path.resolve(protectedDir)))
+    if (relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative)) names.push(relative)
+    // The session works inside the protected directory itself: every relative path is in it.
+    if (relative === "") names.push("*")
+  }
+  const fileRules = names.flatMap((name) =>
+    (["external_directory", "read", "edit"] as const).flatMap((action) => [
+      { action, resource: name, effect: "deny" as const },
+      { action, resource: name === "*" ? "*" : `${name}/*`, effect: "deny" as const },
+    ]),
+  )
+  // The folder's own name too when it is a distinctive dot folder (`.impactd`): `cat ~/.impactd/machine.json`.
+  const base = path.basename(absolute)
+  return [
+    ...fileRules,
+    { action: "shell", resource: `*${absolute}*`, effect: "deny" },
+    ...(base.startsWith(".") && base.length > 2
+      ? [{ action: "shell", resource: `*${base}*`, effect: "deny" as const }]
+      : []),
+  ]
+}
+
+/**
+ * The permission rules of a session in `mode`, working in `directory` (when known), with `protectedDir` out of reach.
+ * Last match wins, so the order is: ask for everything, then what runs by itself, then what is unavailable, then the
+ * mode's widening, and the protected directory last of all, so no mode can reopen it.
+ */
+export const impactRules = (
+  mode: PermissionMode,
+  protectedDir: string,
+  directory?: string,
+  extra: ReadonlyArray<Rule> = [],
+): Array<Rule> => [
+  { action: "*", resource: "*", effect: "ask" },
+  { action: "read", resource: "*", effect: "allow" },
+  { action: "read", resource: "*.env", effect: "ask" },
+  { action: "read", resource: "*.env.*", effect: "ask" },
+  { action: "read", resource: "*.env.example", effect: "allow" },
+  { action: "glob", resource: "*", effect: "allow" },
+  { action: "grep", resource: "*", effect: "allow" },
+  { action: "question", resource: "*", effect: "allow" },
+  { action: "todowrite", resource: "*", effect: "allow" },
+  ...UNAVAILABLE_TOOLS.map((action) => ({ action, resource: "*", effect: "deny" as const })),
+  ...(mode === "auto-edit" ? [{ action: "edit", resource: "*", effect: "allow" as const }] : []),
+  ...extra,
+  ...protectRules(protectedDir, directory),
+]
 
 /** opencode's native v2 config: one provider (Impact), nothing that installs, fetches or reads project config. */
-export const hardenedConfig = (options: Pick<EngineOptions, "inferenceBaseUrl" | "model" | "callTag">) => ({
+export const hardenedConfig = (
+  options: Pick<EngineOptions, "inferenceBaseUrl" | "model" | "callTag"> & { readonly dataDir?: string },
+) => ({
   model: `${PROVIDER_ID}/${options.model}`,
   share: "disabled",
   update: "disable",
@@ -55,7 +161,10 @@ export const hardenedConfig = (options: Pick<EngineOptions, "inferenceBaseUrl" |
     { action: "provider.use", resource: PROVIDER_ID, effect: "allow" },
     { action: "plugin.use", resource: "*", effect: "deny" },
     { action: "websearch.use", resource: "*", effect: "deny" },
+    { action: "mcp.use", resource: "*", effect: "deny" },
+    { action: "skill.use", resource: "*", effect: "deny" },
   ],
+  ...(options.dataDir === undefined ? {} : { permissions: impactRules("ask", options.dataDir) }),
   providers: {
     [PROVIDER_ID]: {
       name: "Impact",
@@ -77,30 +186,465 @@ export const hardenedConfig = (options: Pick<EngineOptions, "inferenceBaseUrl" |
   },
 })
 
-export class Engine extends Context.Service<Engine, OpenCode.Interface>()("impactd/Engine") {
+// --- restart: interrupted turns end, they are never resumed by themselves
+
+/** The last turn event of a durable log, if any. */
+const TURN_EVENTS = new Set([
+  "session.execution.started",
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+])
+
+/**
+ * Replaces opencode's `SessionRestart` sweep (`core/src/session/execution/restart.ts`), which resumes every turn a
+ * previous process left running by calling the model again. Here a turn found running at boot ends: a graceful stop
+ * already wrote `interrupted`/`shutdown` to its log, a crash wrote nothing and gets it now, and either way the
+ * execution claim is released so the session takes the user's next message as a fresh turn. Background jobs of the
+ * old process (a backgrounded shell, a subagent) are left as they are: nothing reports them to the model.
+ */
+export const stopInterruptedTurns = Layer.effect(
+  SessionRestart.Service,
+  Effect.gen(function* () {
+    const store = yield* SessionStore.Service
+    const execution = yield* SessionExecution.Service
+    const bus = yield* Bus.Service
+    const endTurn = Effect.fnUntraced(function* (sessionID: Parameters<typeof store.release>[0]) {
+      let last: string | undefined
+      yield* bus.log({ aggregateID: sessionID }).pipe(
+        Stream.runForEach((item) =>
+          Effect.sync(() => {
+            if (TURN_EVENTS.has(item.type)) last = item.type
+          }),
+        ),
+      )
+      if (last === "session.execution.started") {
+        yield* bus.publish(
+          SessionEvent.Execution.Interrupted,
+          { sessionID, reason: "shutdown" },
+          { commit: () => store.release(sessionID) },
+        )
+      } else {
+        yield* store.release(sessionID)
+      }
+    })
+    return SessionRestart.Service.of({
+      resumeSuspendedSessions: Effect.gen(function* () {
+        yield* store.releaseOrphanedChildClaims()
+        const active = yield* execution.active
+        for (const sessionID of yield* store.listSuspended()) {
+          if (active.has(sessionID)) continue
+          yield* endTurn(sessionID).pipe(
+            Effect.catchCause((cause) => Effect.logWarning("engine: could not end an interrupted turn", cause)),
+          )
+        }
+      }),
+    })
+  }),
+)
+
+const restartNode = makeGlobalNode({
+  service: SessionRestart.Service,
+  layer: stopInterruptedTurns,
+  deps: [SessionStore.node, SessionExecution.node, Bus.node],
+})
+
+// --- the engine as the daemon sees it
+
+/** An engine event, opaque outside this file and the mapper. */
+export type EngineEvent = OcEvent
+
+/** What the server reads of a session. */
+export interface EngineSession {
+  readonly id: string
+  readonly title: string
+  readonly directory: string
+  readonly parentId?: string | undefined
+  readonly agent?: string | undefined
+  readonly archived: boolean
+  readonly updatedAt: number
+  readonly cost: number
+  readonly tokens: Tokens
+  readonly permissionMode: PermissionMode
+}
+
+/** One session's event mapper: assigns `(seq, live)` and keeps what is open for `Synced`. */
+export interface SessionMapper {
+  readonly head: number
+  push(event: EngineEvent, now: number): CodeEnvelope | undefined
+  synced(): CodeEnvelope
+  readonly permissions: () => ReadonlyArray<PermissionAsk>
+  readonly forms: () => ReadonlyArray<FormAsk>
+  /** The session's status as `Synced` would report it. */
+  readonly status: () => Status
+  /** Replaces the open permission asks (after a resubscription, from the engine's own list). */
+  readonly resetPermissions: (asks: ReadonlyArray<PermissionAsk>) => void
+}
+
+export interface CodeEngineShape {
+  readonly name: string
+  readonly version: string
+  /** Every engine event, live. Fails when the engine's bus drops this subscriber (overflow): subscribe again. */
+  readonly events: Stream.Stream<EngineEvent, EngineFailed>
+  /** A session's durable events with seq > `after`, up to its head at the time of the call. */
+  readonly log: (sessionId: string, after: number | null) => Stream.Stream<EngineEvent, EngineFailed>
+  /** A session's durable head (`null` before its first event). */
+  readonly head: (sessionId: string) => Effect.Effect<number | null, EngineFailed>
+  /** The sessions an event concerns (its own, and its parent's for a child's creation). */
+  readonly sessionsOf: (event: EngineEvent) => ReadonlyArray<string>
+  readonly mapper: (sessionId: string) => SessionMapper
+  readonly createSession: (input: {
+    readonly directory: string
+    readonly title?: string | undefined
+    readonly agent?: CodeAgent | undefined
+    readonly model?: string | undefined
+    readonly mode: PermissionMode
+    /** Rules between the mode's and the protected directory's (`smoke` lets its shell command run unasked). */
+    readonly extraRules?: ReadonlyArray<Rule> | undefined
+  }) => Effect.Effect<EngineSession, EngineFailed>
+  readonly getSession: (sessionId: string) => Effect.Effect<EngineSession, SessionNotFound>
+  readonly listSessions: (input: {
+    readonly directory?: string | undefined
+    readonly cursor?: string | undefined
+    readonly limit: number
+  }) => Effect.Effect<{ readonly items: ReadonlyArray<EngineSession>; readonly next: string | null }, EngineFailed>
+  readonly renameSession: (sessionId: string, title: string) => Effect.Effect<void, SessionNotFound>
+  readonly archiveSession: (sessionId: string, archived: boolean) => Effect.Effect<void, SessionNotFound>
+  readonly setMode: (sessionId: string, mode: PermissionMode) => Effect.Effect<void, SessionNotFound>
+  readonly prompt: (input: {
+    readonly sessionId: string
+    readonly messageId: string
+    readonly text: string
+    readonly files: ReadonlyArray<string>
+    readonly delivery?: "steer" | "queue" | undefined
+    readonly model?: string | undefined
+    readonly agent?: CodeAgent | undefined
+  }) => Effect.Effect<{ readonly messageId: string }, SessionNotFound | EngineFailed>
+  readonly interrupt: (sessionId: string, resume: boolean) => Effect.Effect<boolean, SessionNotFound>
+  readonly cancelMessage: (sessionId: string, messageId: string) => Effect.Effect<void, SessionNotFound>
+  readonly replyPermission: (input: {
+    readonly sessionId: string
+    readonly requestId: string
+    readonly decision: "once" | "reject"
+    readonly message?: string | undefined
+  }) => Effect.Effect<void, AskGone>
+  /** The engine's open permission asks of the sessions in `directory`. */
+  readonly pendingPermissions: (
+    directory: string,
+  ) => Effect.Effect<ReadonlyArray<{ readonly sessionId: string; readonly ask: PermissionAsk }>, EngineFailed>
+  readonly replyForm: (sessionId: string, formId: string, answer: FormAnswer) => Effect.Effect<void, AskGone>
+  readonly dismissForm: (sessionId: string, formId: string, message?: string) => Effect.Effect<void, AskGone>
+  readonly vcsStatus: (
+    directory: string,
+  ) => Effect.Effect<{ readonly branch: string | null; readonly files: ReadonlyArray<VcsFile> }, EngineFailed>
+  readonly vcsDiff: (directory: string, file?: string) => Effect.Effect<string, EngineFailed>
+  /** Waits until the session's work is done (`smoke`). */
+  readonly waitIdle: (sessionId: string) => Effect.Effect<void, EngineFailed>
+  /** The session's model context as JSON (`smoke` checks that no key reached it). */
+  readonly transcript: (sessionId: string) => Effect.Effect<string, EngineFailed>
+}
+
+/** Where the daemon keeps a session's permission mode: the session's own metadata. */
+export const MODE_METADATA_KEY = "impactd.permissionMode"
+
+const millis = (value: unknown): number =>
+  DateTime.isDateTime(value)
+    ? DateTime.toEpochMillis(value)
+    : Predicate.isNumber(value)
+      ? value
+      : Predicate.isString(value)
+        ? Date.parse(value)
+        : 0
+
+const engineFailed = (cause: unknown) =>
+  new EngineFailed({
+    message: (Predicate.hasProperty(cause, "message") ? String(cause.message) : String(cause)).slice(0, 300),
+  })
+
+const toSession = (info: any): EngineSession => {
+  const mode = info?.metadata?.[MODE_METADATA_KEY]
+  return {
+    id: String(info.id),
+    title: String(info.title ?? ""),
+    directory: String(info.location?.directory ?? ""),
+    parentId: info.parentID === undefined ? undefined : String(info.parentID),
+    agent: info.agent === undefined ? undefined : String(info.agent),
+    archived: info.time?.archived !== undefined,
+    updatedAt: millis(info.time?.updated),
+    cost: Number(info.cost ?? 0),
+    tokens: {
+      input: info.tokens?.input ?? 0,
+      output: info.tokens?.output ?? 0,
+      reasoning: info.tokens?.reasoning ?? 0,
+      cacheRead: info.tokens?.cache?.read ?? 0,
+      cacheWrite: info.tokens?.cache?.write ?? 0,
+    },
+    permissionMode: mode === "auto-edit" ? "auto-edit" : "ask",
+  }
+}
+
+/** A file path the browser sends, as a URI opencode attaches to a prompt. */
+const fileUri = (file: string) => new URL(`file://${slashes(path.resolve(file))}`).href
+
+/** The engine-neutral face of opencode, over an embedded instance. */
+export const makeCodeEngine = (oc: OpenCode.Interface, options: Pick<EngineOptions, "dataDir">): CodeEngineShape => {
+  const client = oc as any
+  const sessionId = (id: string) => id as any
+  const getInfo = (id: string) =>
+    (oc.sessions.get({ sessionID: sessionId(id) }) as Effect.Effect<any, unknown>).pipe(
+      Effect.mapError(() => new SessionNotFound({ sessionId: id as any })),
+      Effect.flatMap((info) =>
+        info === undefined || info === null
+          ? Effect.fail(new SessionNotFound({ sessionId: id as any }))
+          : Effect.succeed(info),
+      ),
+    )
+  const update = (id: string, input: Record<string, unknown>) =>
+    (client.sessions.update({ sessionID: id, ...input }) as Effect.Effect<void, unknown>).pipe(
+      Effect.mapError(() => new SessionNotFound({ sessionId: id as any })),
+    )
+  const notFound = (id: string) => () => new SessionNotFound({ sessionId: id as any })
+
+  return {
+    name: ENGINE.name,
+    version: ENGINE.version,
+    events: (client.events.subscribe() as Stream.Stream<EngineEvent, unknown>).pipe(Stream.mapError(engineFailed)),
+    log: (id, after) =>
+      (
+        client.experimental.session.log({
+          sessionID: id,
+          ...(after === null ? {} : { after }),
+          follow: false,
+        }) as Stream.Stream<EngineEvent, unknown>
+      ).pipe(
+        Stream.filter((item) => item.type !== "log.synced"),
+        Stream.mapError(engineFailed),
+      ),
+    head: (id) =>
+      (
+        client.experimental.session.log({
+          sessionID: id,
+          after: Number.MAX_SAFE_INTEGER,
+          follow: false,
+        }) as Stream.Stream<{ readonly type: string; readonly seq?: number }, unknown>
+      ).pipe(
+        Stream.runFold(
+          () => null as number | null,
+          (head, item) => (item.type === "log.synced" && item.seq !== undefined ? item.seq : head),
+        ),
+        Effect.mapError(engineFailed),
+      ),
+    sessionsOf,
+    mapper: (id) => {
+      const mapper = new Mapper(id)
+      return {
+        get head() {
+          return mapper.head
+        },
+        push: (event, now) => mapper.push(event, now),
+        synced: () => mapper.synced(),
+        permissions: () => [...mapper.open.permissions.values()],
+        forms: () => [...mapper.open.forms.values()],
+        status: () => {
+          const asks = mapper.open.permissions.size + mapper.open.forms.size
+          return asks > 0 ? { _tag: "WaitingForYou", asks } : (mapper.open.status as Status)
+        },
+        resetPermissions: (asks) => {
+          mapper.open.permissions.clear()
+          for (const ask of asks) mapper.open.permissions.set(ask.requestId, ask)
+        },
+      }
+    },
+    createSession: (input) =>
+      Effect.gen(function* () {
+        const directory = absolutePath(input.directory)
+        const info = yield* (
+          oc.sessions.create({
+            location: { directory },
+            ...(input.title === undefined ? {} : { title: input.title }),
+            ...(input.agent === undefined ? {} : { agent: input.agent as any }),
+            ...(input.model === undefined ? {} : { model: { id: input.model, providerID: PROVIDER_ID } as any }),
+            metadata: { [MODE_METADATA_KEY]: input.mode },
+            permissions: impactRules(input.mode, options.dataDir, directory, input.extraRules),
+          } as any) as Effect.Effect<any, unknown>
+        ).pipe(Effect.mapError(engineFailed))
+        return toSession(info)
+      }),
+    getSession: (id) => getInfo(id).pipe(Effect.map(toSession)),
+    listSessions: (input) =>
+      (
+        client.sessions.list({
+          limit: input.limit,
+          order: "desc",
+          ...(input.directory === undefined ? {} : { directory: absolutePath(input.directory) }),
+          ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+        }) as Effect.Effect<any, unknown>
+      ).pipe(
+        Effect.map((page) => ({
+          items: (page.data ?? []).map(toSession),
+          next: page.cursor?.next ?? null,
+        })),
+        Effect.mapError(engineFailed),
+      ),
+    renameSession: (id, title) => update(id, { title }),
+    archiveSession: (id, archived) => update(id, { archived }),
+    setMode: (id, mode) =>
+      Effect.gen(function* () {
+        const info = yield* getInfo(id)
+        yield* update(id, {
+          metadata: { ...info.metadata, [MODE_METADATA_KEY]: mode },
+          permissions: impactRules(mode, options.dataDir, info.location?.directory),
+        })
+      }),
+    prompt: (input) =>
+      Effect.gen(function* () {
+        yield* getInfo(input.sessionId)
+        if (input.model !== undefined) {
+          yield* (
+            client.sessions.switchModel({
+              sessionID: input.sessionId,
+              model: { id: input.model, providerID: PROVIDER_ID },
+            }) as Effect.Effect<void, unknown>
+          ).pipe(Effect.mapError(engineFailed))
+        }
+        if (input.agent !== undefined) {
+          yield* (
+            client.sessions.switchAgent({ sessionID: input.sessionId, agent: input.agent }) as Effect.Effect<
+              void,
+              unknown
+            >
+          ).pipe(Effect.mapError(engineFailed))
+        }
+        const item = yield* (
+          client.sessions.prompt({
+            sessionID: input.sessionId,
+            id: input.messageId,
+            text: input.text,
+            ...(input.files.length === 0 ? {} : { files: input.files.map((file) => ({ uri: fileUri(file) })) }),
+            ...(input.delivery === undefined ? {} : { delivery: input.delivery }),
+          }) as Effect.Effect<any, unknown>
+        ).pipe(Effect.mapError(engineFailed))
+        return { messageId: String(item?.id ?? input.messageId) }
+      }),
+    interrupt: (id, resume) =>
+      (
+        client.sessions.interrupt({ sessionID: id, ...(resume ? { resume: true } : {}) }) as Effect.Effect<any, unknown>
+      ).pipe(
+        Effect.map((answer) => answer?.interrupted === true),
+        Effect.mapError(notFound(id)),
+      ),
+    cancelMessage: (id, messageId) =>
+      (client.sessions.inbox.cancel({ sessionID: id, inboxID: messageId }) as Effect.Effect<void, unknown>).pipe(
+        Effect.mapError(notFound(id)),
+      ),
+    replyPermission: (input) =>
+      (
+        client.permission.reply({
+          sessionID: input.sessionId,
+          requestID: input.requestId,
+          decision: input.decision,
+          ...(input.message === undefined ? {} : { message: input.message }),
+        }) as Effect.Effect<void, unknown>
+      ).pipe(Effect.mapError(() => new AskGone({ id: input.requestId }))),
+    pendingPermissions: (directory) =>
+      (client.permission.request.list({ location: { directory } }) as Effect.Effect<any, unknown>).pipe(
+        Effect.map((answer) =>
+          (answer.data ?? []).map((request: any) => ({
+            sessionId: String(request.sessionID),
+            ask: permissionAsk(request),
+          })),
+        ),
+        Effect.mapError(engineFailed),
+      ),
+    replyForm: (id, formId, answer) =>
+      (client.sessions.form.reply({ sessionID: id, formID: formId, answer }) as Effect.Effect<void, unknown>).pipe(
+        Effect.mapError(() => new AskGone({ id: formId })),
+      ),
+    dismissForm: (id, formId, message) =>
+      (
+        client.sessions.form.cancel({
+          sessionID: id,
+          formID: formId,
+          ...(message === undefined ? {} : { message }),
+        }) as Effect.Effect<void, unknown>
+      ).pipe(Effect.mapError(() => new AskGone({ id: formId }))),
+    vcsStatus: (directory) =>
+      Effect.gen(function* () {
+        const location = { directory }
+        const info = yield* (client.vcs.get({ location }) as Effect.Effect<any, unknown>).pipe(
+          Effect.orElseSucceed(() => undefined),
+        )
+        const status = yield* (client.vcs.status({ location }) as Effect.Effect<any, unknown>).pipe(
+          Effect.mapError(engineFailed),
+        )
+        return {
+          branch: info?.data?.branch?.current ?? null,
+          files: (status.data ?? []).map((file: any): VcsFile => ({
+            path: String(file.file),
+            status: file.status === "added" || file.status === "deleted" ? file.status : "modified",
+            additions: file.additions ?? 0,
+            deletions: file.deletions ?? 0,
+          })),
+        }
+      }),
+    vcsDiff: (directory, file) =>
+      (
+        client.vcs.diff({ location: { directory }, mode: "working", untracked: "include" }) as Effect.Effect<
+          any,
+          unknown
+        >
+      ).pipe(
+        Effect.map((answer) =>
+          (answer.data ?? [])
+            .filter((entry: any) => entry.more !== true && (file === undefined || entry.file === file))
+            .map((entry: any) => String(entry.patch))
+            .join("\n"),
+        ),
+        Effect.mapError(engineFailed),
+      ),
+    waitIdle: (id) =>
+      (client.experimental.session.wait({ sessionID: id }) as Effect.Effect<void, unknown>).pipe(
+        Effect.mapError(engineFailed),
+      ),
+    transcript: (id) =>
+      (client.sessions.context({ sessionID: id }) as Effect.Effect<unknown, unknown>).pipe(
+        Effect.map((context) => JSON.stringify(context)),
+        Effect.mapError(engineFailed),
+      ),
+  }
+}
+
+export class Engine extends Context.Service<Engine, CodeEngineShape>()("impactd/Engine") {
   static readonly layer = (options: EngineOptions) =>
     Layer.effect(
       Engine,
       Effect.gen(function* () {
         mkdirSync(options.dataDir, { recursive: true })
-        const engine = yield* OpenCode.create({
-          app: { name: "impactd", version: options.appVersion },
-          database: { path: path.join(options.dataDir, "engine.db") },
-          // The durable per-session log (seq) is what CodeRpcs.SessionEvents replays after a reconnect.
-          events: { persist: true },
-          models: { fetch: false },
-          fetch: options.egress.injected,
-          config: {
-            content: JSON.stringify(hardenedConfig(options)),
-            project: false,
-            claude: false,
-            directory: path.join(options.dataDir, "config"),
+        const engine = yield* OpenCode.create(
+          {
+            app: { name: "impactd", version: options.appVersion },
+            database: { path: path.join(options.dataDir, "engine.db") },
+            // The durable per-session log (seq) is what CodeRpcs.SessionEvents replays after a reconnect.
+            events: { persist: true },
+            models: { fetch: false },
+            fetch: options.egress.injected,
+            config: {
+              content: JSON.stringify(hardenedConfig(options)),
+              project: false,
+              claude: false,
+              directory: path.join(options.dataDir, "config"),
+            },
+            instructions: { claude: false },
+            // Warnings and errors only, to stderr; opencode's own log never sees the key (spike, [V]).
+            log: {
+              level: "warn",
+              emit: (entry) => console.error(JSON.stringify({ level: entry.level, message: entry.message })),
+            },
           },
-          instructions: { claude: false },
-          // Warnings and errors only, to stderr; opencode's own log never sees the key (spike, [V]).
-          log: { level: "warn", emit: (entry) => console.error(JSON.stringify({ level: entry.level, message: entry.message })) },
-        }).pipe(Effect.mapError((cause) => new EngineStartFailed({ message: String(cause) })))
-        return Engine.of(engine)
+          // The embed hook is opencode's only way to replace a service of the host; `stopInterruptedTurns` says why.
+          { overrides: [SessionRestart.node.replace(restartNode)] },
+        ).pipe(Effect.mapError((cause) => new EngineStartFailed({ message: String(cause) })))
+        return Engine.of(makeCodeEngine(engine, options))
       }),
     )
 }

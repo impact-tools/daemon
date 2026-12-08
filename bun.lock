@@ -9,8 +9,10 @@
         "@noble/ciphers": "2.4.0",
         "@noble/curves": "2.4.0",
         "@noble/hashes": "2.4.0",
+        "@opencode/core": "2.4.3",
         "@opencode/schema": "2.4.3",
         "@opencode/sdk": "2.4.3",
+        "@opencode/util": "2.4.3",
         "effect": "4.1.7",
       },
       "devDependencies": {

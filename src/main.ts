@@ -38,7 +38,7 @@ class SmokeTimedOut extends Schema.TaggedError<SmokeTimedOut>()("SmokeTimedOut",
 class UsageError extends Schema.TaggedError<UsageError>()("UsageError", { message: Schema.String }) {}
 
 const DEFAULT_API = "https://api.impact-relay.com"
-/** The engine's model until the daemon reads Impact's catalogue (task 3.2); the CLI's default too. */
+/** The engine's model until the daemon reads Impact's model catalogue; the CLI's default too. */
 const DEFAULT_MODEL = "gpt-6.1-sol"
 
 const data = Flag.String("data").pipe(
@@ -254,21 +254,24 @@ const smoke = Command.make(
     yield* Effect.gen(function* () {
       const engine = yield* Engine
       const bootMs = Math.round(performance.now() - startedAt)
-      const session = yield* engine.sessions.create({
-        location: { directory: absolutePath(flags.project) },
+      const session = yield* engine.createSession({
+        directory: absolutePath(flags.project),
         title: "smoke",
+        mode: "ask",
+        // Nobody is there to answer: the smoke turn's one shell command runs unasked.
+        extraRules: [{ action: "shell", resource: "*", effect: "allow" }],
       })
       const sessionID = session.id
       const turnStart = performance.now()
-      yield* engine.sessions.prompt({ sessionID, text: flags.prompt })
-      yield* engine.experimental.session.wait({ sessionID }).pipe(
+      yield* engine.prompt({ sessionId: sessionID, messageId: `msg_smoke${Date.now()}`, text: flags.prompt, files: [] })
+      yield* engine.waitIdle(sessionID).pipe(
         Effect.timeoutOrElse({
           duration: Duration.seconds(flags.timeout),
           orElse: () => Effect.fail(new SmokeTimedOut({ seconds: flags.timeout })),
         }),
       )
       const turnMs = Math.round(performance.now() - turnStart)
-      const transcript = JSON.stringify(yield* engine.sessions.context({ sessionID }))
+      const transcript = yield* engine.transcript(sessionID)
       yield* Console.log(
         JSON.stringify({
           sessionID,

@@ -1,10 +1,11 @@
 /**
  * The browser's side of a Code connection, for tests: dial the relay with a client ticket, open the Noise NK channel
- * to the daemon's key, send the hello with an admission, then call a small `EchoRpcs` group that the daemon side
- * serves with {@link serveEcho} (the `CodeRpcs` server arrives with task 3.2).
+ * to the daemon's key, send the hello with an admission, then call RPCs: a small `EchoRpcs` group that the daemon side
+ * serves with {@link serveEcho} (the connector's own tests), or the daemon's `CodeRpcs` ({@link codeThroughRelay}).
  */
 import { Effect, Exit, Layer, Schema, type Scope } from "effect"
-import { Rpc, RpcClient, RpcGroup, RpcServer } from "effect/rpc"
+import { Rpc, RpcClient, type RpcClientError, RpcGroup, RpcServer } from "effect/rpc"
+import { CodeRpcs } from "../src/protocol/contract/CodeRpcs.ts"
 import {
   CodeRpcSerialization,
   layerClientProtocol,
@@ -37,20 +38,39 @@ export interface BrowserOptions {
   readonly admission: string
 }
 
+/** The RPC socket of a browser connection through the relay (channel open, hello sent). */
+const browserSocket = (options: BrowserOptions) =>
+  Effect.gen(function* () {
+    const transport = yield* RelayTransport.dialRelay(options.relayUrl, options.ticket)
+    const { openClient } = yield* SecureChannelFactory
+    const channel = yield* openClient({
+      transport,
+      machineId: options.machineId,
+      connectionId: options.cid,
+      daemonPublicKey: options.daemonPublicKey,
+    })
+    const socket = yield* makeClientRpcSocket(channel, { admission: options.admission })
+    return yield* Layer.build(layerClientProtocol(socket).pipe(Layer.provide(CodeRpcSerialization)))
+  })
+
+/** Connects and runs `use` with a `CodeRpcs` client; the exit says whether the daemon served it. */
+export const codeThroughRelay = <A, E>(
+  options: BrowserOptions,
+  use: (client: RpcClient.FromGroup<typeof CodeRpcs, RpcClientError.RpcClientError>) => Effect.Effect<A, E>,
+) =>
+  Effect.runPromiseExit(
+    Effect.gen(function* () {
+      const protocol = yield* browserSocket(options)
+      const client = yield* RpcClient.make(CodeRpcs).pipe(Effect.provideContext(protocol))
+      return yield* use(client)
+    }).pipe(Effect.scoped, Effect.provide(SecureChannelFactory.layer), Effect.timeout("15 seconds")),
+  )
+
 /** Connects and calls `Echo` once; the exit says whether the daemon served it. */
 export const echoThroughRelay = (options: BrowserOptions, text: string) =>
   Effect.runPromiseExit(
     Effect.gen(function* () {
-      const transport = yield* RelayTransport.dialRelay(options.relayUrl, options.ticket)
-      const { openClient } = yield* SecureChannelFactory
-      const channel = yield* openClient({
-        transport,
-        machineId: options.machineId,
-        connectionId: options.cid,
-        daemonPublicKey: options.daemonPublicKey,
-      })
-      const socket = yield* makeClientRpcSocket(channel, { admission: options.admission })
-      const protocol = yield* Layer.build(layerClientProtocol(socket).pipe(Layer.provide(CodeRpcSerialization)))
+      const protocol = yield* browserSocket(options)
       const client = yield* RpcClient.make(EchoRpcs).pipe(Effect.provideContext(protocol))
       return yield* client.Echo({ text })
     }).pipe(Effect.scoped, Effect.provide(SecureChannelFactory.layer), Effect.timeout("15 seconds")),

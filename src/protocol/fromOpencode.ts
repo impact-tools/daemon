@@ -43,7 +43,8 @@ const content = (c: any): any[] =>
   (Array.isArray(c) ? c : []).map((p: any) =>
     p?.type === "text" ? { _tag: "Text", text: String(p.text ?? "") } : { _tag: "Media", mime: String(p?.mime ?? p?.mediaType ?? "application/octet-stream"), uri: String(p?.uri ?? p?.url ?? "") },
   )
-const permissionAsk = (d: any) => ({
+/** An opencode permission request (an event's data or a pending request) as the contract's ask. */
+export const permissionAsk = (d: any) => ({
   requestId: d.id,
   ...(d.source?.type === "tool" ? { callId: d.source.id, messageId: d.source.messageID } : {}),
   action: d.action,
@@ -195,6 +196,18 @@ export interface Open {
   usage: { cost: number; tokens: any } | null
 }
 
+/**
+ * The sessions an opencode event concerns: its own, and for a child's creation also its parent's (where it shows as
+ * `ChildSession`). Engine-wide events (catalogs, project, vcs) concern none.
+ */
+export const sessionsOf = (e: OcEvent): ReadonlyArray<string> => {
+  const d = e.data ?? {}
+  const own = d.sessionID ?? d.form?.sessionID
+  const ids: Array<string> = typeof own === "string" ? [own] : []
+  if (e.type === "session.created" && typeof d.parentID === "string") ids.push(d.parentID)
+  return ids
+}
+
 /** One per session: assigns (seq, live) and keeps what is open for Synced. */
 export class Mapper {
   head = -1
@@ -206,8 +219,10 @@ export class Mapper {
   push(e: OcEvent, now: number): CodeEnvelope | undefined {
     const d = e.data ?? {}
     // child sessions announce themselves in the parent's stream
+    // child sessions announce themselves in the parent's stream; the event is durable in the CHILD's log, so in the
+    // parent's stream it is live (it carries the parent's head, never a seq of its own)
     if (e.type === "session.created" && d.parentID === this.sessionId) {
-      return this.wrap(e, { _tag: "ChildSession", childId: d.sessionID, title: d.title ?? "", ...(d.agent ? { agent: d.agent } : {}) } as any, now)
+      return this.wrap(e, { _tag: "ChildSession", childId: d.sessionID, title: d.title ?? "", ...(d.agent ? { agent: d.agent } : {}) } as any, now, true)
     }
     const sid = d.sessionID ?? d.form?.sessionID
     if (sid !== this.sessionId) return undefined
@@ -222,8 +237,8 @@ export class Mapper {
     return this.wrap(e, ev, now)
   }
 
-  private wrap(e: OcEvent, event: CodeEvent, now: number): CodeEnvelope {
-    const durable = e.durable !== undefined
+  private wrap(e: OcEvent, event: CodeEvent, now: number, live = false): CodeEnvelope {
+    const durable = e.durable !== undefined && !live
     return { sessionId: this.sessionId as any, seq: this.head, live: durable ? 0 : ++this.live, at: e.created ?? now, event }
   }
 

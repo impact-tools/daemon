@@ -1,6 +1,7 @@
 /**
  * `impactd run` as a process, from source, against the mock API, the mock /v1 and the mock relay: it fetches the
- * inference key with the machine token, boots the engine, goes online at the relay, answers `status` on its control
+ * inference key with the machine token, boots the engine, goes online at the relay, serves `CodeRpcs` to an admitted
+ * browser connection, answers `status` on its control
  * socket, refuses a second instance, turns `revoked` (and stays up) when Impact revokes the machine, and stops on
  * `stop`. The key and the machine token never show in its environment, its output or its files (but `machine.json`
  * for the token). A corrupted `machine.json` stops it with exit code 78 and is left as it was.
@@ -9,6 +10,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
+import { MVP_CAPABILITIES } from "../src/protocol/contract/Capabilities.ts"
+import { codeThroughRelay, succeeded } from "./browser.ts"
 import { type MockApi, startMockApi } from "./mock-api.ts"
 import { type MockRelay, startMockRelay } from "./mock-relay.ts"
 import { startMockV1 } from "./mock-v1.ts"
@@ -85,6 +88,14 @@ describe("impactd run", () => {
       expect(JSON.stringify(report)).not.toContain(KEY)
       expect(JSON.stringify(report)).not.toContain(token)
       expect(api.calls.some((call) => call.rpc === "MachinesInferenceKey" && call.caller === "Machine")).toBe(true)
+
+      // A browser connection through the relay is served the daemon's CodeRpcs.
+      const tickets = await api.browserTickets(machine.machineId, "user_run", "Firefox on Linux")
+      const info = await codeThroughRelay(
+        { relayUrl: relay.url, machineId: machine.machineId, daemonPublicKey: machine.publicKey, ...tickets },
+        (client) => client.Info(),
+      )
+      expect(succeeded(info)?.capabilities).toEqual([...MVP_CAPABILITIES])
 
       const second = await output(impactd(home, ["run", "--model", "mock-coder"]))
       expect(second.code).not.toBe(0)

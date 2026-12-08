@@ -23,7 +23,18 @@ It runs with the user's privileges, next to their code and credentials: treat ev
   harness of the phase-0 spike must again show zero egress besides inference. Its event log is experimental
   (`/api/experimental/session/:id/log`): re-run the event-mapping checks too.
 - Internal SDK paths (`@opencode/sdk/dist/internal/*`, e.g. `createWithHost` for in-process PTY attach) are allowed
-  only behind one function in `src/engine.ts`, with a comment naming why.
+  only behind one function in `src/engine.ts`, with a comment naming why. The same holds for `@opencode/core/*` and
+  `@opencode/util/*`: today only `stopInterruptedTurns`, which replaces opencode's `SessionRestart` (an interrupted
+  turn is never resumed by itself: it ends `interrupted`/`shutdown`, and no `/v1` call happens until the user writes;
+  the owner's decision). Re-check it on every bump (`test/code-server.test.ts`, "a restart in the middle of a turn").
+- The rest of the daemon sees the engine as `Engine` (`CodeEngineShape` in `src/engine.ts`), in the contract's terms;
+  `src/server/` (the `CodeRpcs` server: `CodeServer`, `Sessions`, `Asks`, `Workspace`) never touches opencode's API.
+- What the agent may do is the session's own permission rules (`impactRules` in `src/engine.ts`; opencode evaluates
+  them last and children inherit them): Ask by default, web fetch/search, skills and image/video generation never
+  offered, and the daemon's state directory (`~/.impactd`) denied to every file action and to shell commands that name
+  it, in every mode. A new mode or rule keeps that directory's rules last.
+- Clients reach files only inside the machine's roots (by default the home directory), never the state directory
+  (`src/server/Workspace.ts`, paths compared after resolving symlinks); anything else is `PathRefused`.
 
 ## Secrets
 
@@ -95,5 +106,10 @@ N and N−1 talk to the same daemon.
   admissions signed with a run key); `test/mock-relay.ts` fakes the relay. `test/relay-wrangler.test.ts` runs the
   real relay (`packages/code-relay` of the monorepo next to this repository) in local `wrangler dev`, and skips
   without it (CI) or with `IMPACTD_SKIP_WRANGLER=1`.
+- `test/code-server.test.ts` drives `CodeRpcs` end to end over the real channel on an in-memory socket pair
+  (`test/code-client.ts`): asks, breaks and `SessionEvents(after)`, the agent's limits, roots, and restarts (graceful,
+  and a SIGKILLed `test/engine-host.ts`). With `IMPACTD_RECORD_FIXTURES=1` it rewrites
+  `test/fixtures/envelopes-<version>.ndjson`, the envelopes the web's thread tests decode (copy it to the monorepo's
+  `packages/public-schemas/test/fixtures/code/`; a recorded version is never deleted there).
 - `bun run build:all` builds linux-x64, darwin-arm64 and windows-x64 (install with `bun install --os='*' --cpu='*'`).
 - Comments and docs are in English. Keep JSDoc on exported functions.

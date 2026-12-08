@@ -7,6 +7,14 @@
  *
  * When the last user message contains IMPACTD_SMOKE the "model" drives a 3-step agent turn:
  *   1. the read tool on `file`, 2. a shell command, 3. a final answer quoting both results.
+ *
+ * Scripted turns for the `CodeRpcs` tests, by a marker in the last user message (one tool call, then a text answer
+ * quoting the tool's result):
+ *   [S-shell]          the shell tool writes and prints `out.txt`
+ *   [S-read <path>]    the read tool on <path>
+ *   [S-question]       the question tool (a form with one choice)
+ *   [S-long]           a long answer streamed slowly (~4 s), for stops, restarts and breaks mid-stream
+ *   [S-tools]          a text answer naming the tools it was offered
  */
 export interface MockRequest {
   readonly path: string
@@ -97,8 +105,67 @@ export const startMockV1 = (options: { readonly key: string; readonly file: stri
       const lastUser = [...body.messages].reverse().find((m) => m.role === "user")
       const id = `gen_mock${(++seq).toString().padStart(6, "0")}`
 
-      let plan: { reasoning?: string; text?: string; call?: { name: string; args: Record<string, unknown> } }
-      if (!(tools.length > 0 && text(lastUser?.content).includes("IMPACTD_SMOKE"))) plan = { text: "Smoke session" }
+      let plan: {
+        reasoning?: string
+        text?: string
+        call?: { name: string; args: Record<string, unknown> }
+        /** ms between frames (2 by default) */
+        pace?: number
+      }
+      const userText = text(lastUser?.content)
+      const marker = /\[S-([a-z]+)(?: ([^\]]+))?\]/.exec(userText)
+      const last = body.messages.at(-1)
+      if (tools.length > 0 && marker !== null) {
+        const tool = (name: string) => pickTool(tools, [name])
+        if (last?.role === "tool") {
+          plan = { text: `Tool said: ${text(last.content).replace(/\s+/g, " ").slice(0, 200)}. Done.` }
+        } else if (marker[1] === "shell" && tool("shell")) {
+          const sh = tool("shell")!
+          plan = {
+            text: "Running it. ",
+            call: {
+              name: sh.function.name,
+              args: argsFor(sh, {
+                command: "echo hi-from-tool > out.txt && cat out.txt",
+                description: "write out.txt",
+              }),
+            },
+          }
+        } else if (marker[1] === "read" && tool("read")) {
+          const read = tool("read")!
+          plan = {
+            call: {
+              name: read.function.name,
+              args: argsFor(read, { filePath: marker[2] ?? "", path: marker[2] ?? "" }),
+            },
+          }
+        } else if (marker[1] === "question" && tool("question")) {
+          plan = {
+            call: {
+              name: tool("question")!.function.name,
+              args: {
+                questions: [
+                  {
+                    question: "Which colour?",
+                    header: "Colour",
+                    options: [
+                      { label: "Red", description: "warm" },
+                      { label: "Blue", description: "cold" },
+                    ],
+                  },
+                ],
+              },
+            },
+          }
+        } else if (marker[1] === "long") {
+          plan = { text: Array.from({ length: 160 }, (_, i) => `w${i} `).join(""), pace: 25 }
+        } else if (marker[1] === "tools") {
+          plan = { text: `TOOLS ${tools.map((t) => t.function.name).join(",")}` }
+        } else {
+          plan = { text: `Unknown marker ${marker[1]}` }
+        }
+      } else if (!(tools.length > 0 && text(lastUser?.content).includes("IMPACTD_SMOKE")))
+        plan = { text: "Smoke session" }
       else if (toolResults.length === 0) {
         const read = pickTool(tools, ["read", "read_file", "view"])
         plan = read
@@ -154,7 +221,8 @@ export const startMockV1 = (options: { readonly key: string; readonly file: stri
       const frames: Array<string> = [chunk({ role: "assistant", content: "" })]
       if (plan.reasoning) for (const w of plan.reasoning.split(/(?<= )/)) frames.push(chunk({ reasoning_content: w }))
       frames.push(": keep-alive\n\n")
-      if (plan.text) for (const w of plan.text.match(/.{1,24}/gs) ?? []) frames.push(chunk({ content: w }))
+      if (plan.text)
+        for (const w of plan.text.match(plan.pace ? /\S+ ?/gs : /.{1,24}/gs) ?? []) frames.push(chunk({ content: w }))
       if (plan.call) {
         frames.push(
           chunk({
@@ -173,10 +241,19 @@ export const startMockV1 = (options: { readonly key: string; readonly file: stri
       const stream = new ReadableStream({
         async start(controller) {
           for (const frame of frames) {
-            controller.enqueue(encoder.encode(frame))
-            await Bun.sleep(2)
+            if (req.signal.aborted) break
+            try {
+              controller.enqueue(encoder.encode(frame))
+            } catch {
+              break
+            }
+            await Bun.sleep(plan.pace ?? 2)
           }
-          controller.close()
+          try {
+            controller.close()
+          } catch {
+            // The client went away.
+          }
         },
       })
       return new Response(stream, {

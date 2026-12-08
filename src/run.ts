@@ -5,18 +5,22 @@
  *     single-instance lock and opens the local control socket (`control.ts`).
  *  2. Fetches the machine's inference key with the machine token (`MachinesInferenceKey`) into memory, and installs
  *     the egress guard with it (`egress.ts`): the key is never in the environment, a file or a log.
- *  3. Boots the engine (`engine.ts`).
- *  4. Connects to the relay (`relay/Connector.ts`) until it is stopped, revoked or replaced.
+ *  3. Boots the engine (`engine.ts`) and the `CodeRpcs` server over it (`server/CodeServer.ts`).
+ *  4. Connects to the relay (`relay/Connector.ts`) until it is stopped, revoked or replaced, and serves `CodeRpcs` on
+ *     every browser connection that passes admission.
  *
  * A revoked machine (the API refuses the token, or the relay closes with 4401 and the API agrees) stops talking to
  * Impact and stays up as `revoked` in `status`, so `impact daemon status` can say why; `impact daemon login` registers
  * it again. Network trouble at start is waited out with backoff.
  */
-import { Deferred, Duration, Effect, Layer, Redacted, Result, type Scope, SemVer } from "effect"
+import { Context, Deferred, Duration, Effect, Layer, Redacted, Result, type Scope, SemVer } from "effect"
+import { homedir } from "node:os"
 import pkg from "../package.json" with { type: "json" }
 import { serveControl } from "./control.ts"
 import { type EgressRecord, makeEgress, userAgent } from "./egress.ts"
 import { Engine, ENGINE } from "./engine.ts"
+import { MVP_CAPABILITIES } from "./protocol/contract/Capabilities.ts"
+import { makeCodeServer } from "./server/CodeServer.ts"
 import { type KeyHolder, refuseKeyInEnvironment, renewableKey } from "./key.ts"
 import {
   type HostCallError,
@@ -108,7 +112,11 @@ export const machineInference = Effect.fnUntraced(function* (
 /** Fresh relay grants of a registered machine (`MachinesHostToken`), checked (`toGrant`). */
 export const hostGrants = (api: MachineApiShape, machine: Machine) =>
   api
-    .hostToken(machineAuth(machine), { daemonVersion: pkg.version, engineVersion: ENGINE.version, capabilities: [] })
+    .hostToken(machineAuth(machine), {
+      daemonVersion: pkg.version,
+      engineVersion: ENGINE.version,
+      capabilities: [...MVP_CAPABILITIES],
+    })
     .pipe(
       Effect.mapError((error): LoginRequired | GrantUnavailable =>
         isLoginRequired(error)
@@ -136,19 +144,14 @@ export interface StatusReport {
 
 export interface RunOptions {
   readonly dataDir: string
-  /** The model the engine starts with, until the daemon reads Impact's catalogue (task 3.2). */
+  /** The model the engine starts with, until the daemon reads Impact's catalogue. */
   readonly model: string
   readonly settings?: Partial<ConnectorSettings> | undefined
-  /** Serves an admitted browser connection. Until the `CodeRpcs` server exists (task 3.2) it is only held open. */
+  /** Folders a browser may reach (sessions, files). By default the home directory. */
+  readonly roots?: ReadonlyArray<string> | undefined
+  /** Serves an admitted browser connection; by default the `CodeRpcs` server (tests swap it). */
   readonly serve?: ((connection: AdmittedConnection) => Effect.Effect<void, never, Scope.Scope>) | undefined
 }
-
-/** Holds a connection open without serving it: the placeholder until the `CodeRpcs` server (task 3.2). */
-const holdConnection = (connection: AdmittedConnection) =>
-  Effect.logInfo("relay: no sessions are served yet").pipe(
-    Effect.annotateLogs({ cid: connection.connectionId }),
-    Effect.andThen(Effect.never),
-  )
 
 /** Whether `minimum` is a newer version than `own` (unparseable versions never are). */
 export const isOutdated = (own: string, minimum: string) => {
@@ -218,7 +221,7 @@ export const runDaemon = Effect.fn("runDaemon")(function* (options: RunOptions) 
       nativeFetch,
     )
     globalThis.fetch = Object.assign(egress.global, { preconnect: () => undefined }) as typeof fetch
-    yield* Layer.build(
+    const engineContext = yield* Layer.build(
       Engine.layer({
         appVersion: pkg.version,
         inferenceBaseUrl: inference.baseUrl,
@@ -228,13 +231,19 @@ export const runDaemon = Effect.fn("runDaemon")(function* (options: RunOptions) 
         egress,
       }),
     )
+    const server = yield* makeCodeServer({
+      engine: Context.get(engineContext, Engine),
+      daemonVersion: pkg.version,
+      roots: options.roots ?? [homedir()],
+      dataDir: options.dataDir,
+    })
 
     const fetchGrant = hostGrants(api, machine)
     const connector = yield* makeConnector({
       machineId: machine.machineId,
       keyPair: machine.keyPair,
       fetchGrant,
-      serve: options.serve ?? holdConnection,
+      serve: options.serve ?? server.serve,
       settings: options.settings,
       onState: (relay) => {
         if (status.state === "revoked") return update({ relay })
