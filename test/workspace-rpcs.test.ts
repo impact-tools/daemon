@@ -2,8 +2,8 @@
  * A smoke of each workspace RPC of 0.2.0 over the real channel (`code-client.ts`) against the booted engine
  * (`code-harness.ts`): projects and `impact.json`, worktrees (create, archive, unarchive), git with a local bare
  * remote (commit, push, pull, diff, discard, merges), files (write with a stale hash, watch), terminals (bytes and
- * exit), session history (fork, revert, delete; a deleted or archived session's asks closed, in `AsksPending` and the
- * replica's rows), commands, attachments and the machine's settings.
+ * exit), session history (fork, revert, delete; a deleted, archived or stopped session's asks closed, in `AsksPending`
+ * and the replica's rows), commands, attachments and the machine's settings.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { Effect, Exit, Scope, Stream } from "effect"
@@ -330,15 +330,20 @@ describe("workspace RPCs", () => {
     expect(failure(await runExit(ref.client.SessionDelete({ sessionId: forked.id as SessionId })))._tag).toBe(
       "SessionNotFound",
     )
-    // A session waiting for a permission, deleted or archived: its ask leaves AsksPending, the engine and the replica.
-    for (const close of ["delete", "archive"] as const) {
+    // A session waiting for a permission, deleted, archived or stopped: its ask leaves AsksPending, the engine and the
+    // replica (a stop's through the turn's end, so a moment later).
+    for (const close of ["delete", "archive", "stop"] as const) {
       const asking = await run(ref.client.SessionsCreate({ directory: worktree, title: `asking, ${close}` }))
       await run(ref.client.SessionPrompt({ sessionId: asking.id, clientMessageId: close, text: "[S-shell] do it" }))
       await until("the ask's row", () => store.where("ask", "sessionId", asking.id).length === 1)
       const requestId = store.where("ask", "sessionId", asking.id)[0]!["id"] as string
       expect((await run(ref.client.AsksPending())).permissions.map((ask): string => ask.requestId)).toContain(requestId)
       if (close === "delete") await run(ref.client.SessionDelete({ sessionId: asking.id }))
-      else await run(ref.client.SessionArchive({ sessionId: asking.id, archived: true }))
+      else if (close === "archive") await run(ref.client.SessionArchive({ sessionId: asking.id, archived: true }))
+      else {
+        expect((await run(ref.client.SessionStop({ sessionId: asking.id }))).stopped).toBe(true)
+        await until("the stopped turn's ask row deleted", () => store.where("ask", "sessionId", asking.id).length === 0)
+      }
       expect((await run(ref.client.AsksPending())).permissions.map((ask): string => ask.requestId)).not.toContain(
         requestId,
       )

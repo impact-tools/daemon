@@ -385,6 +385,11 @@ export class Mapper {
    * or never said so): the live `PermissionResolved` (`cancelled`) and `FormResolved` (`dismissed`) that say it.
    */
   dropAsks(now: number): Array<CodeEnvelope> {
+    return this.closeAsks().map((event) => this.wrap({ type: "impactd.asks.dropped", created: now }, event, now, true))
+  }
+
+  /** Forgets the open asks; the events that resolve them. */
+  private closeAsks(): Array<CodeEvent> {
     const o = this.open
     const events: Array<CodeEvent> = [
       ...[...o.permissions.keys()].map(
@@ -394,7 +399,7 @@ export class Mapper {
     ]
     o.permissions.clear()
     o.forms.clear()
-    return events.map((event) => this.wrap({ type: "impactd.asks.dropped", created: now }, event, now, true))
+    return events
   }
 
   private track(ev: any, now: number) {
@@ -517,8 +522,10 @@ export class Mapper {
         break
       case "TurnEnded":
         o.status = { _tag: "Idle" }
-        // a turn that ends drops whatever it left open (opencode ends parts before the terminal event)
+        // a turn that ends drops whatever it left open (opencode ends parts before the terminal event); an ask it left
+        // (a stopped turn: opencode drops it without a reply) is resolved live, `cancelled`/`dismissed`
         o.parts.clear()
+        this.extras.push(...this.closeAsks())
         break
     }
   }

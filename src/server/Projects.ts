@@ -27,6 +27,9 @@ import { type CodeState, folderId, type ProjectRecord, type WorkspaceRecord } fr
 import type { Terminals } from "./Terminals.ts"
 import { projectId, type Workspace } from "./Workspace.ts"
 
+/** Sessions per page when a workspace's archive lists its sessions. */
+const SESSION_PAGE = 200
+
 /** The project's config file, at its folder's root. */
 export const CONFIG_FILE = "impact.json"
 /** How long `impact.json`'s teardown may run before archiving goes on without it. */
@@ -246,24 +249,32 @@ export const makeProjects = (options: {
     return record
   })
 
-  /** Sessions in `directory`, archived (their asks closed) or brought back. */
-  const archiveSessions = (directory: string, archived: boolean) =>
-    engine.listSessions({ directory, limit: 200, archived: !archived }).pipe(
-      Effect.flatMap((page) =>
-        Effect.forEach(
-          page.items,
-          (session) =>
-            engine
-              .archiveSession(session.id, archived)
-              .pipe(
-                Effect.andThen(archived ? (options.onSessionArchived?.(session.id) ?? Effect.void) : Effect.void),
-                Effect.ignore,
-              ),
-          { discard: true },
-        ),
-      ),
-      Effect.ignore,
+  /**
+   * Every session in `directory`, archived (their asks closed) or brought back. The list is read whole, page by page,
+   * before any is changed: archiving one moves it out of the filtered list the cursor walks.
+   */
+  const archiveSessions = Effect.fnUntraced(function* (directory: string, archived: boolean) {
+    const ids: Array<string> = []
+    let cursor: string | undefined
+    do {
+      const page = yield* engine
+        .listSessions({ directory, cursor, limit: SESSION_PAGE, archived: !archived })
+        .pipe(Effect.orElseSucceed(() => ({ items: [], next: null })))
+      ids.push(...page.items.map((session) => session.id))
+      cursor = page.next ?? undefined
+    } while (cursor !== undefined)
+    yield* Effect.forEach(
+      ids,
+      (id) =>
+        engine
+          .archiveSession(id, archived)
+          .pipe(
+            Effect.andThen(archived ? (options.onSessionArchived?.(id) ?? Effect.void) : Effect.void),
+            Effect.ignore,
+          ),
+      { discard: true },
     )
+  })
 
   const runTeardown = (record: WorkspaceRecord) => {
     const commands = projectConfigOf(readConfigFile(record.directory).raw).worktree?.teardown ?? []

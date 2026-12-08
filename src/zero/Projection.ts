@@ -11,7 +11,8 @@
  *   drops what it left streaming and marks tools it left running `interrupted`.
  * - Messages: the user's (`UserQueued`) and each model call (`StepStarted` … `StepEnded`/`StepFailed`).
  * - Live events touch only what lists show: the asks (`PermissionAsked`/`Resolved`, `FormAsked`/`Resolved`), the
- *   status (`StatusChanged`) and the totals (`Usage`). Deltas and progress never reach the replica.
+ *   status (`StatusChanged`) and the totals (`Usage`). Deltas and progress never reach the replica. A turn's end
+ *   deletes the asks it left (a stopped turn's: the engine drops them without a reply).
  *
  * Durable envelopes apply once, in order: the caller skips a seq at or below `session.head` and fills a gap from the
  * log first (`ZeroWriter.ts`).
@@ -226,6 +227,7 @@ export const applyEnvelope = (store: CodeStore, envelope: CodeEnvelope): Applied
         return
       case "TurnEnded":
         closeTurn()
+        store.removeWhere("ask", "sessionId", sessionId)
         fields["turnOpen"] = false
         fields["turnStartedAt"] = null
         fields["retry"] = null
