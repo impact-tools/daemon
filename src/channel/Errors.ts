@@ -91,8 +91,8 @@ export class SecureChannelRejected extends Error {
 /** The channel or its transport is closed (or closed during the handshake). */
 export class ChannelClosed extends Error {
   readonly _tag = "ChannelClosed";
-  readonly code?: number;
-  readonly reason?: string;
+  readonly code?: number | undefined;
+  readonly reason?: string | undefined;
 
   constructor(message: string, code?: number, reason?: string) {
     super(message);
@@ -111,7 +111,7 @@ export class ChannelClosed extends Error {
 export class RecordFailed extends Error {
   readonly _tag = "RecordFailed";
   readonly closeCode: number;
-  readonly reason?: ProtectedRecordFailureReason;
+  readonly reason?: ProtectedRecordFailureReason | undefined;
 
   constructor(message: string, closeCode: number, reason?: ProtectedRecordFailureReason) {
     super(message);
