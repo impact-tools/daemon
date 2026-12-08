@@ -4,13 +4,14 @@
  * (`MachineConfig.worktreesRoot`, by default `~/.impact/worktrees/<project>/<slug>`, which must lie inside the roots).
  * Archiving a worktree archives its sessions (and closes their asks), closes its terminals, runs the teardown of `impact.json` and removes the
  * folder (the branch stays); unarchiving makes the folder again on that branch. With `MachineConfig.autoArchiveMerged`
- * the periodic re-read (`refresh`) archives a clean worktree whose branch was merged into its base. The rows live in
- * `State.ts`.
+ * the periodic re-read (`refresh`) archives a clean worktree whose branch was merged into its base. A project may also
+ * come from a clone (`ProjectClone`, `projects.clone.v1`): the machine's own git clones into a new folder, which is then
+ * added as `ProjectAdd` adds one. The rows live in `State.ts`.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
-import { Effect } from "effect"
+import { Effect, Fiber } from "effect"
 import type { CodeEngineShape } from "../engine.ts"
 import {
   FileChanged,
@@ -153,8 +154,28 @@ export const projectConfigOf = (raw: Record<string, any>): ProjectConfig => {
   }
 }
 
+/** Whether `name` names one folder: not blank, no separator, not `.` or `..`, not read as an option. */
+const isFolderName = (name: string) =>
+  name !== "" && name !== "." && name !== ".." && !/[/\\\0]/.test(name) && !name.startsWith("-")
+
+/** Whether `directory` is there and holds anything (or is not a folder at all). */
+const occupied = (directory: string) => {
+  if (!existsSync(directory)) return false
+  return !statSync(directory).isDirectory() || readdirSync(directory).length > 0
+}
+
 export interface Projects {
   readonly add: (directory: string) => Effect.Effect<Project, PathRefused>
+  /**
+   * `ProjectClone`: `url` cloned into the new folder `name` inside `directory`, then added. A retry with the same
+   * `idempotencyKey` answers the project the first call made; a second call for a folder being cloned waits for it.
+   */
+  readonly clone: (input: {
+    readonly url: string
+    readonly directory: string
+    readonly name: string
+    readonly idempotencyKey?: string | undefined
+  }) => Effect.Effect<Project, PathRefused | GitFailed>
   readonly remove: (projectId: string) => Effect.Effect<void, ProjectNotFound>
   readonly rename: (projectId: string, name: string | null) => Effect.Effect<Project, ProjectNotFound>
   readonly settings: (
@@ -373,24 +394,72 @@ export const makeProjects = (options: {
     }
   })
 
+  const addProject = (directory: string) =>
+    Effect.gen(function* () {
+      const resolved = yield* workspace.projectDirectory(directory)
+      const id = projectId(resolved)
+      const now = Date.now()
+      const record = state.project(id) ?? {
+        id,
+        directory: resolved,
+        customName: null,
+        icon: null,
+        defaultBranch: null,
+        createdAt: now,
+        updatedAt: now,
+      }
+      if (state.project(id) === undefined) state.putProject(record)
+      yield* refreshProject(record)
+      return toProjectRow(record)
+    })
+
+  /**
+   * Clones into `target` (absent or empty), then adds it. A failed clone leaves the folder as it found it: gone, or
+   * empty. It runs on its own fiber, so a client that drops while it runs doesn't cut it short; a retry finds it.
+   */
+  const cloneInto = Effect.fnUntraced(function* (url: string, target: string, remember: string | undefined) {
+    if (occupied(target)) {
+      return yield* new GitFailed({ message: `${target} is already there and isn't empty`, reason: "folder-not-empty" })
+    }
+    const existed = existsSync(target)
+    yield* Git.clone(url, target).pipe(
+      Effect.tapError(() =>
+        Effect.sync(() => {
+          rmSync(target, { recursive: true, force: true })
+          if (existed) mkdirSync(target)
+        }),
+      ),
+    )
+    const project = yield* addProject(target)
+    if (remember !== undefined) state.rememberIdempotent(remember, project.id)
+    return project
+  })
+  /** The clones running now, by their folder. */
+  const cloning = new Map<string, Fiber.Fiber<Project, PathRefused | GitFailed>>()
+
   return {
-    add: (directory) =>
+    add: addProject,
+    clone: (input) =>
       Effect.gen(function* () {
-        const resolved = yield* workspace.projectDirectory(directory)
-        const id = projectId(resolved)
-        const now = Date.now()
-        const record = state.project(id) ?? {
-          id,
-          directory: resolved,
-          customName: null,
-          icon: null,
-          defaultBranch: null,
-          createdAt: now,
-          updatedAt: now,
-        }
-        if (state.project(id) === undefined) state.putProject(record)
-        yield* refreshProject(record)
-        return toProjectRow(record)
+        // the idempotency map holds a workspace id for `WorkspaceCreate`, a project id under `clone:`
+        const remember = input.idempotencyKey === undefined ? undefined : `clone:${input.idempotencyKey}`
+        const made = remember === undefined ? undefined : state.project(state.idempotent(remember) ?? "")
+        if (made !== undefined) return toProjectRow(made)
+        const name = input.name.trim()
+        if (!isFolderName(name)) return yield* new PathRefused({ path: input.name, reason: "not a folder name" })
+        const url = yield* Git.cloneUrl(input.url)
+        const parent = yield* workspace.resolve(input.directory)
+        if (!statSync(parent).isDirectory())
+          return yield* new PathRefused({ path: input.directory, reason: "not a folder" })
+        const target = yield* workspace.resolveNew(parent, name)
+        const running = cloning.get(target)
+        if (running !== undefined) return yield* Fiber.join(running)
+        const fiber = yield* cloneInto(url, target, remember).pipe(
+          Effect.ensuring(Effect.sync(() => cloning.delete(target))),
+          Effect.forkDetach,
+        )
+        cloning.set(target, fiber)
+        return yield* Fiber.join(fiber)
       }),
     remove: (id) => findProject(id).pipe(Effect.map(() => state.removeProject(id))),
     rename: (id, name) =>

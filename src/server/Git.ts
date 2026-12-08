@@ -41,13 +41,22 @@ const childEnv = () => ({
   LC_ALL: "C",
 })
 
-/** Runs `argv` in `cwd`; never fails on a non-zero exit (the caller decides), only when it cannot start or times out. */
-export const exec = (argv: ReadonlyArray<string>, cwd: string, timeout = LOCAL_TIMEOUT, stdin?: string) =>
+/**
+ * Runs `argv` in `cwd`; never fails on a non-zero exit (the caller decides), only when it cannot start or times out.
+ * `env` adds variables to the child's environment.
+ */
+export const exec = (
+  argv: ReadonlyArray<string>,
+  cwd: string,
+  timeout = LOCAL_TIMEOUT,
+  stdin?: string,
+  env?: Readonly<Record<string, string>>,
+) =>
   Effect.tryPromise({
     try: async (signal) => {
       const proc = Bun.spawn([...argv], {
         cwd,
-        env: childEnv(),
+        env: { ...childEnv(), ...env },
         stdin: stdin === undefined ? "ignore" : new TextEncoder().encode(stdin),
         stdout: "pipe",
         stderr: "pipe",
@@ -402,6 +411,44 @@ export const commit = Effect.fnUntraced(function* (
   if (ran.code !== 0) return yield* failed(["git", ...args], ran)
   return { commit: (yield* git(cwd, ["rev-parse", "HEAD"])).trim() }
 })
+
+/** How long a clone may take: a large repository over a slow line takes minutes, not seconds. */
+export const CLONE_TIMEOUT = 30 * 60_000
+/**
+ * The transports a clone may use (`GIT_ALLOW_PROTOCOL`): the network ones, never `ext::` (runs a command), `fd::` or
+ * a local path.
+ */
+const CLONE_PROTOCOLS = "https:http:ssh:git"
+/** A remote as git takes it: `https://…`, `http://…`, `ssh://…`, `git://…` or scp's `user@host:path`. */
+const REMOTE = /^(?:https?:\/\/|ssh:\/\/|git:\/\/)\S+$|^[\w.-]+@[\w.-]+:[^\s:]\S*$/
+
+/** The remote a client asked to clone, refused unless it is a network remote git would not read as an option. */
+export const cloneUrl = (url: string): Effect.Effect<string, GitFailed> => {
+  const trimmed = url.trim()
+  return REMOTE.test(trimmed) && !trimmed.startsWith("-")
+    ? Effect.succeed(trimmed)
+    : Effect.fail(new GitFailed({ message: `not a repository address git can clone: ${JSON.stringify(trimmed)}` }))
+}
+
+/**
+ * `git clone` of `url` into `directory` (absent or empty), with the machine's own credentials (its credential helper,
+ * its ssh keys) and prompts off: a remote that needs a password nobody stored fails instead of waiting.
+ */
+export const clone = (url: string, directory: string) =>
+  exec(["git", "clone", "--quiet", "--", url, directory], path.dirname(directory), CLONE_TIMEOUT, undefined, {
+    GIT_ALLOW_PROTOCOL: CLONE_PROTOCOLS,
+  }).pipe(
+    Effect.flatMap((ran) =>
+      ran.code === 0 ? Effect.void : Effect.fail(failed(["git", "clone"], { ...ran, stderr: cloneError(ran.stderr) })),
+    ),
+  )
+
+/** git's error output of a failed clone without its `Cloning into …` line. */
+const cloneError = (stderr: string) =>
+  stderr
+    .split("\n")
+    .filter((line) => !line.startsWith("Cloning into"))
+    .join("\n")
 
 export const push = Effect.fnUntraced(function* (cwd: string, force: boolean) {
   const branch = yield* currentBranch(cwd)

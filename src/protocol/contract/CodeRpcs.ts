@@ -91,7 +91,8 @@ export class WorkspaceNotFound extends Schema.TaggedError<WorkspaceNotFound, { r
  * `not-a-repository`, `local-workspace` (the project's own checkout can't be archived), `branch-exists`,
  * `no-message` (v1 commits need a typed message), `nothing-to-commit`, `conflict`, `rejected` (the remote refused a
  * push), `dirty` (uncommitted changes in the way), `gh-missing` (no `gh` on the machine: PRs are unavailable),
- * `gh-unauthenticated`, `no-pull-request`, `timeout`. A reader treats other values as unknown.
+ * `gh-unauthenticated`, `no-pull-request`, `timeout`, `folder-not-empty` (a clone's folder is there and holds files).
+ * A reader treats other values as unknown.
  */
 export class GitFailed extends Schema.TaggedError<GitFailed, { readonly brand: unique symbol }>()("GitFailed", {
   message: Schema.String,
@@ -607,6 +608,22 @@ export class CodeRpcs extends RpcGroup.make(
     success: Schema.Struct({ config: ProjectConfig, revision: Schema.NullOr(Schema.String) }),
     error: Schema.Union([ProjectNotFound, NotSupported]),
   }),
+  /**
+   * Clones `url` (any remote the machine's git reaches, with the machine's own credentials: none travel through Impact)
+   * into the new folder `name` inside `directory`, then adds it as `ProjectAdd` does (`projects.clone.v1`). A folder
+   * `name` that is there and not empty is refused (`GitFailed` `folder-not-empty`). The answer comes when the clone is
+   * done; `idempotencyKey` makes a retry answer the project the first call made, or wait for its clone still running.
+   */
+  Rpc.make("ProjectClone", {
+    payload: {
+      url: Schema.String,
+      directory: Schema.String,
+      name: Schema.String,
+      idempotencyKey: Schema.optional(Schema.String),
+    },
+    success: Project,
+    error: Schema.Union([PathRefused, GitFailed, NotSupported]),
+  }),
   /** Writes the sections given, keeping the file's other keys. A stale `expectedRevision` writes nothing. */
   Rpc.make("ProjectConfigWrite", {
     payload: {
@@ -723,6 +740,16 @@ export class CodeRpcs extends RpcGroup.make(
     payload: { directory: Schema.String, message: Schema.String, files: Schema.optional(Schema.Array(Schema.String)) },
     success: Schema.Struct({ commit: Schema.String }),
     error: Schema.Union([PathRefused, GitFailed, NotSupported]),
+  }),
+  /**
+   * A commit message for what `GitCommit` with the same `files` would commit (every change when absent, new files
+   * included), written by a model of the machine's Impact account from the diff (`git.message.v1`). Nothing is
+   * committed. No change: `GitFailed` `nothing-to-commit`; the model failed or answered nothing: `EngineFailed`.
+   */
+  Rpc.make("GitCommitMessage", {
+    payload: { directory: Schema.String, files: Schema.optional(Schema.Array(Schema.String)) },
+    success: Schema.Struct({ message: Schema.String }),
+    error: Schema.Union([PathRefused, GitFailed, EngineFailed, NotSupported]),
   }),
   /** Pushes the current branch, setting its upstream on `origin` the first time. `force` is `--force-with-lease`. */
   Rpc.make("GitPush", {

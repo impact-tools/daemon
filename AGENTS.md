@@ -78,6 +78,9 @@ It runs with the user's privileges, next to their code and credentials: treat ev
   injected fetch with the call tag (keyed like inference, never `globalThis.fetch`), keeps the models with tools, and
   `catalogPlugin` (an SDK plugin, the only one) adds them to the Impact provider. It reads at start, every 6 h and on
   an unknown model; it is no model call, so it is the one `/v1` request made without the user.
+- `GitCommitMessage` (`src/server/CommitMessage.ts`) asks `/v1/chat/completions` once per model it tries, through the
+  same injected fetch with the call tag, only when a client asks for a message. The diff and the message never reach a
+  log line.
 - Keyed inference requests carry `user-agent: impactd/<version> opencode/<version> (<os>-<arch>)` (`userAgent` in
   `src/egress.ts`): Impact attributes them to Impact Code by it.
 - The daemon never listens on a TCP port. Clients reach it only through the relay (outbound WSS, `src/relay/`); the

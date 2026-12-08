@@ -106,7 +106,7 @@ describe("impactd run", () => {
         { relayUrl: relay.url, machineId: machine.machineId, daemonPublicKey: machine.publicKey, ...tickets },
         (client) => client.Info(),
       )
-      expect(succeeded(info)?.capabilities).toEqual([...capabilities(true), Capability.zero])
+      expect(succeeded(info)?.capabilities).toEqual([...capabilities(true), Capability.gitMessage, Capability.zero])
       // The API is told exactly what Info announces.
       expect(api.machines.get(machine.machineId)?.capabilities).toEqual(succeeded(info)?.capabilities)
 

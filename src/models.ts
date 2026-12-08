@@ -29,6 +29,10 @@ export interface CatalogModel {
   readonly outputTokens: number
   /** Takes images as input (`vision`). */
   readonly vision: boolean
+  /** USD per million input and output tokens, when the row says (`GitCommitMessage` picks a cheap model by them). */
+  readonly price?: { readonly input: number; readonly output: number } | undefined
+  /** The reasoning efforts the model takes (`reasoning_efforts`); empty when it has none or the row doesn't say. */
+  readonly efforts?: ReadonlyArray<string> | undefined
 }
 
 /** What the daemon reads of a row of the OpenAI-shaped list; every other field is ignored. */
@@ -38,6 +42,10 @@ const ModelRow = Schema.Struct({
   context_length: Schema.optional(Schema.Number),
   max_output_tokens: Schema.optional(Schema.Number),
   capabilities: Schema.optional(Schema.Array(Schema.String)),
+  reasoning_efforts: Schema.optional(Schema.Array(Schema.String)),
+  pricing: Schema.optional(
+    Schema.Struct({ input: Schema.optional(Schema.Number), output: Schema.optional(Schema.Number) }),
+  ),
 })
 const ModelList = Schema.Struct({ data: Schema.Array(Schema.Unknown) })
 const decodeList = Schema.decodeUnknownEffect(ModelList)
@@ -61,12 +69,17 @@ export const toolModels = (body: unknown): Effect.Effect<ReadonlyArray<CatalogMo
         const { id, capabilities = [] } = row.value
         if (id === "" || seen.has(id) || !capabilities.includes("tools")) continue
         seen.add(id)
+        const { pricing, reasoning_efforts: efforts = [] } = row.value
         models.push({
           id,
           name: row.value.display_name || id,
           contextTokens: positive(row.value.context_length, DEFAULT_CONTEXT),
           outputTokens: positive(row.value.max_output_tokens, DEFAULT_OUTPUT),
           vision: capabilities.includes("vision"),
+          ...(pricing?.input === undefined || pricing.output === undefined
+            ? {}
+            : { price: { input: pricing.input, output: pricing.output } }),
+          ...(efforts.length === 0 ? {} : { efforts }),
         })
       }
       return models
@@ -108,7 +121,10 @@ const sameList = (a: ReadonlyArray<CatalogModel>, b: ReadonlyArray<CatalogModel>
       model.name === other.name &&
       model.contextTokens === other.contextTokens &&
       model.outputTokens === other.outputTokens &&
-      model.vision === other.vision
+      model.vision === other.vision &&
+      model.price?.input === other.price?.input &&
+      model.price?.output === other.price?.output &&
+      (model.efforts ?? []).join() === (other.efforts ?? []).join()
     )
   })
 

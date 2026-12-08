@@ -11,8 +11,10 @@
  * - Workspace: `FsList`/`FsRead`/`FsFind` and `VcsStatus`/`VcsDiff`, inside the machine's roots only
  *   (`Workspace.ts`), else `PathRefused`.
  * - Session history (`session.v2`): delete, fork, revert/unrevert, commands, attachments (`Files.ts`).
- * - Projects and workspaces (`projects.v1`, `Projects.ts`): the registry and the git worktrees, in `State.ts`.
- * - Git and PRs (`git.v1`, `Git.ts`), file changes (`fs.v1`, `fs.write.v1`, `Files.ts`), jobs, machine settings
+ * - Projects and workspaces (`projects.v1`, `Projects.ts`): the registry and the git worktrees, in `State.ts`; a project
+ *   cloned with the machine's git (`projects.clone.v1`).
+ * - Git and PRs (`git.v1`, `Git.ts`), a commit message written by a model (`git.message.v1`, `CommitMessage.ts`, when
+ *   the daemon has a way to Impact's models), file changes (`fs.v1`, `fs.write.v1`, `Files.ts`), jobs, machine settings
  *   (`appendSystemPrompt` goes to the engine's instructions, `autoArchiveMerged` acts in the workspaces' re-read).
  * - Terminals (`terminal.v1`, `Terminals.ts`): on unless `MachineConfig.terminalEnabled` is false.
  * - `Info` announces what this daemon serves (`capabilities`).
@@ -30,6 +32,7 @@ import {
   CodeRpcs,
   EngineFailed,
   GitFailed,
+  NotSupported,
   PathRefused,
   type PermissionMode,
   type SessionSummary,
@@ -37,6 +40,7 @@ import {
 } from "../protocol/contract/CodeRpcs.ts"
 import type { AdmittedConnection } from "../relay/Admission.ts"
 import { closeAsks, dismissForm, pendingAsks, replyForm, replyPermission } from "./Asks.ts"
+import type { CommitMessageWriter } from "./CommitMessage.ts"
 import { makeSessionHub, type SessionHub } from "./Sessions.ts"
 import { makeAttachments, makeFiles } from "./Files.ts"
 import * as Git from "./Git.ts"
@@ -62,6 +66,8 @@ export interface CodeServerOptions {
   readonly onSessionChanged?: ((sessionId: string) => Effect.Effect<void>) | undefined
   /** Hears a deleted or archived session's asks were closed (the Code replica deletes its rows). */
   readonly onAsksDropped?: ((sessionId: string) => Effect.Effect<void>) | undefined
+  /** Writes commit messages with a model through Impact (`git.message.v1`, announced only with it). */
+  readonly commitMessages?: CommitMessageWriter | undefined
 }
 
 /** Sessions per `SessionsList` page when the client names no limit, and at most. */
@@ -80,6 +86,7 @@ export const capabilities = (terminal: boolean): Array<string> => [
   Capability.fs,
   Capability.fsWrite,
   Capability.projects,
+  Capability.projectsClone,
   Capability.sessionV2,
   Capability.git,
   Capability.jobs,
@@ -118,7 +125,11 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
   const workspace = makeWorkspace({ roots: options.roots, hidden: [options.dataDir] })
   const state = options.state ?? openCodeState(options.dataDir)
   const terminalEnabled = () => state.config().terminalEnabled !== false
-  const announced = () => [...capabilities(terminalEnabled()), ...(options.capabilities?.() ?? [])]
+  const announced = () => [
+    ...capabilities(terminalEnabled()),
+    ...(options.commitMessages === undefined ? [] : [Capability.gitMessage]),
+    ...(options.capabilities?.() ?? []),
+  ]
   const terminals = makeTerminals(state, terminalEnabled)
   yield* Effect.addFinalizer(() => Effect.sync(() => terminals.closeAll()))
   // `~/.impact` (worktrees, attachments) under the first root: the home directory unless the machine says otherwise
@@ -328,6 +339,8 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
     AttachmentPut: ({ name, bytes, path }) => attachments.put({ name, bytes, path }),
     JobCancel: ({ sessionId, jobId }) => engine.cancelJob(sessionId, jobId),
     ProjectAdd: ({ directory }) => projects.add(directory),
+    ProjectClone: ({ url, directory, name, idempotencyKey }) =>
+      projects.clone({ url, directory, name, idempotencyKey }),
     ProjectRemove: ({ projectId }) => projects.remove(projectId),
     ProjectRename: ({ projectId, name }) => projects.rename(projectId, name),
     ProjectSettingsSet: ({ projectId, icon, defaultBranch }) => projects.settings(projectId, { icon, defaultBranch }),
@@ -366,6 +379,14 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
         const cwd = yield* repo(directory)
         for (const file of selected ?? []) yield* workspace.resolveNew(cwd, file)
         return yield* Git.commit(cwd, message, selected)
+      }),
+    GitCommitMessage: ({ directory, files: selected }) =>
+      Effect.gen(function* () {
+        const writer = options.commitMessages
+        if (writer === undefined) return yield* new NotSupported({ message: "this daemon writes no commit messages" })
+        const cwd = yield* repo(directory)
+        for (const file of selected ?? []) yield* workspace.resolveNew(cwd, file)
+        return { message: yield* writer.write(cwd, selected, state.config().defaultModel) }
       }),
     GitPush: ({ directory, force }) => repo(directory).pipe(Effect.flatMap((cwd) => Git.push(cwd, force === true))),
     GitPull: ({ directory, rebase }) => repo(directory).pipe(Effect.flatMap((cwd) => Git.pull(cwd, rebase === true))),

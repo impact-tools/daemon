@@ -43,6 +43,10 @@ export const Capability = {
    * `zero/queries.ts`, over the channel's Zero frames (`ZeroFrames.ts`). Without it the web reads the RPCs.
    */
   zero: "zero.v1",
+  /** `ProjectClone`: a repository cloned with the machine's own git into a new folder, then added as a project. */
+  projectsClone: "projects.clone.v1",
+  /** `GitCommitMessage`: a commit message written by a model from the working tree's changes. */
+  gitMessage: "git.message.v1",
 } as const;
 export type Capability = (typeof Capability)[keyof typeof Capability];
 
@@ -87,6 +91,7 @@ export const RPC_CAPABILITY: { readonly [Tag in CodeRpcTag]: Capability } = {
   ProjectSettingsSet: Capability.projects,
   ProjectConfigRead: Capability.projects,
   ProjectConfigWrite: Capability.projects,
+  ProjectClone: Capability.projectsClone,
   WorkspaceCreate: Capability.projects,
   WorkspaceUpdate: Capability.projects,
   WorkspaceArchiveRisk: Capability.projects,
@@ -108,6 +113,7 @@ export const RPC_CAPABILITY: { readonly [Tag in CodeRpcTag]: Capability } = {
   GitCommitDiff: Capability.git,
   GitDiscard: Capability.git,
   GitCommit: Capability.git,
+  GitCommitMessage: Capability.gitMessage,
   GitPush: Capability.git,
   GitPull: Capability.git,
   GitMerge: Capability.git,

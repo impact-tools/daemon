@@ -22,6 +22,7 @@ import { Engine, ENGINE } from "./engine.ts"
 import { type KeepAwakeMode, makeKeepAwake, platformInhibitor } from "./keepawake.ts"
 import { makeModelCatalog, REFRESH_EVERY } from "./models.ts"
 import { makeCodeServer } from "./server/CodeServer.ts"
+import { makeCommitMessageWriter } from "./server/CommitMessage.ts"
 import { startZeroHost, type ZeroHost, type ZeroState } from "./zero/ZeroHost.ts"
 import { type KeyHolder, refuseKeyInEnvironment, renewableKey } from "./key.ts"
 import {
@@ -277,6 +278,13 @@ export const runDaemon = Effect.fn("runDaemon")(function* (options: RunOptions) 
       capabilities: () => zero?.capabilities ?? [],
       onSessionChanged: (sessionId) => zero?.touch(sessionId) ?? Effect.void,
       onAsksDropped: (sessionId) => zero?.dropAsks(sessionId) ?? Effect.void,
+      commitMessages: makeCommitMessageWriter({
+        baseUrl: inference.baseUrl,
+        fetch: egress.injected,
+        callTag,
+        models: catalog.current,
+        fallbackModel: () => options.model,
+      }),
     })
     const zeroHost = yield* startZeroHost({
       enabled: options.zero ?? true,
