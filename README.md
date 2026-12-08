@@ -28,7 +28,7 @@ browser (impact-relay.com/code) ──WSS──▶ relay (Cloudflare Worker + Du
 
 ## Status
 
-0.4.0. What works and is tested:
+0.5.0. What works and is tested:
 
 - `impactd login` (device flow as client `impact-daemon`, or a join token typed at a prompt) and the credentials file
   `~/.impactd/machine.json` (0600; a corrupted one stops the daemon with exit code 78).
@@ -45,6 +45,11 @@ browser (impact-relay.com/code) ──WSS──▶ relay (Cloudflare Worker + Du
 - The machine's Code settings (0.4.0): `appendSystemPrompt` reaches every session's next turn as instructions (the
   engine's global `AGENTS.md` in `~/.impactd/config`), and `autoArchiveMerged` archives a clean worktree once its branch
   is merged into the project's base (found in the 15 s re-read of the workspaces' branches).
+- Clone and commit messages (0.5.0): `ProjectClone` (`projects.clone.v1`) clones a repository with the machine's own
+  git and credentials (network transports only, prompts off, 30 minutes at most) into a new or empty folder and adds
+  it as a project; `GitCommitMessage` (`git.message.v1`) writes a commit message from the working tree's diff with a
+  cheap model of the machine's catalogue, through the same keyed `/v1` as inference (the diff and the message are
+  never logged).
 - Every model of Impact's catalogue with tools (`GET /v1/models` with the machine key, read at start, every 6 h and
   when a client names a model the list lacks): the web's model picker works for all of them.
 - Keep-awake (`--keep-awake busy|always|off`, default `busy`: only while a turn runs) and the log file
