@@ -54,6 +54,10 @@ export interface CodeServerOptions {
   readonly permissionMode?: PermissionMode | undefined
   /** The daemon's Code state (projects, workspaces, settings, terminals); opened under `dataDir` when absent. */
   readonly state?: CodeState | undefined
+  /** What else `Info` announces (the Zero host's `zero.v1`, `zero/ZeroHost.ts`). */
+  readonly capabilities?: (() => ReadonlyArray<string>) | undefined
+  /** Hears a session's title, mode or archived flag changed by an RPC (the Code replica reads it again). */
+  readonly onSessionChanged?: ((sessionId: string) => Effect.Effect<void>) | undefined
 }
 
 /** Sessions per `SessionsList` page when the client names no limit, and at most. */
@@ -147,6 +151,8 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
     } satisfies SessionSummary
   })
 
+  const changed = (sessionId: string) => () => options.onSessionChanged?.(sessionId) ?? Effect.void
+
   const handlers = CodeRpcs.of({
     Info: () =>
       Effect.gen(function* () {
@@ -157,7 +163,7 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
         return {
           daemonVersion: options.daemonVersion,
           engine: { name: engine.name, version: engine.version },
-          capabilities: capabilities(terminalEnabled()),
+          capabilities: [...capabilities(terminalEnabled()), ...(options.capabilities?.() ?? [])],
           projects: [
             ...state.projects().map(toProjectRow),
             ...directories
@@ -195,9 +201,11 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
         yield* hub.mapper(session.id)
         return yield* summary(session)
       }),
-    SessionRename: ({ sessionId, title }) => engine.renameSession(sessionId, title),
-    SessionArchive: ({ sessionId, archived }) => engine.archiveSession(sessionId, archived),
-    SessionSetMode: ({ sessionId, mode }) => engine.setMode(sessionId, mode),
+    SessionRename: ({ sessionId, title }) =>
+      engine.renameSession(sessionId, title).pipe(Effect.tap(changed(sessionId))),
+    SessionArchive: ({ sessionId, archived }) =>
+      engine.archiveSession(sessionId, archived).pipe(Effect.tap(changed(sessionId))),
+    SessionSetMode: ({ sessionId, mode }) => engine.setMode(sessionId, mode).pipe(Effect.tap(changed(sessionId))),
     SessionPrompt: ({ sessionId, clientMessageId, text, files, delivery, model, agent, variant }) =>
       Effect.gen(function* () {
         const session = yield* engine.getSession(sessionId)
@@ -245,20 +253,18 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
         return yield* engine.vcsDiff(resolved, path).pipe(Effect.orElseSucceed(() => ""))
       }),
     TerminalOpen: ({ directory, cols, rows, command, title }) =>
-      workspace
-        .projectDirectory(directory)
-        .pipe(
-          Effect.flatMap((resolved) =>
-            terminals.open({
-              directory: resolved,
-              workspaceId: workspaceIdOf(resolved) ?? null,
-              cols,
-              rows,
-              command,
-              title,
-            }),
-          ),
+      workspace.projectDirectory(directory).pipe(
+        Effect.flatMap((resolved) =>
+          terminals.open({
+            directory: resolved,
+            workspaceId: workspaceIdOf(resolved) ?? null,
+            cols,
+            rows,
+            command,
+            title,
+          }),
         ),
+      ),
     TerminalWrite: ({ terminalId, data }) => terminals.write(terminalId, data),
     TerminalResize: ({ terminalId, cols, rows }) => terminals.resize(terminalId, cols, rows),
     TerminalClose: ({ terminalId }) => terminals.close(terminalId),

@@ -23,6 +23,7 @@ import { type KeepAwakeMode, makeKeepAwake, platformInhibitor } from "./keepawak
 import { makeModelCatalog, REFRESH_EVERY } from "./models.ts"
 import { MVP_CAPABILITIES } from "./protocol/contract/Capabilities.ts"
 import { makeCodeServer } from "./server/CodeServer.ts"
+import { startZeroHost, type ZeroHost, type ZeroState } from "./zero/ZeroHost.ts"
 import { type KeyHolder, refuseKeyInEnvironment, renewableKey } from "./key.ts"
 import {
   type HostCallError,
@@ -112,21 +113,25 @@ export const machineInference = Effect.fnUntraced(function* (
 })
 
 /** Fresh relay grants of a registered machine (`MachinesHostToken`), checked (`toGrant`). */
-export const hostGrants = (api: MachineApiShape, machine: Machine) =>
-  api
-    .hostToken(machineAuth(machine), {
+export const hostGrants = (
+  api: MachineApiShape,
+  machine: Machine,
+  capabilities: () => ReadonlyArray<string> = () => [],
+) =>
+  Effect.suspend(() =>
+    api.hostToken(machineAuth(machine), {
       daemonVersion: pkg.version,
       engineVersion: ENGINE.version,
-      capabilities: [...MVP_CAPABILITIES],
-    })
-    .pipe(
-      Effect.mapError((error): LoginRequired | GrantUnavailable =>
-        isLoginRequired(error)
-          ? new LoginRequired({ message: loginMessage(error) })
-          : new GrantUnavailable({ message: `${error._tag}: ${error.message}` }),
-      ),
-      Effect.flatMap((token: HostToken) => toGrant(token)),
-    )
+      capabilities: [...MVP_CAPABILITIES, ...capabilities()],
+    }),
+  ).pipe(
+    Effect.mapError((error): LoginRequired | GrantUnavailable =>
+      isLoginRequired(error)
+        ? new LoginRequired({ message: loginMessage(error) })
+        : new GrantUnavailable({ message: `${error._tag}: ${error.message}` }),
+    ),
+    Effect.flatMap((token: HostToken) => toGrant(token)),
+  )
 
 /** What `impactd status` reports. Never a secret. */
 export interface StatusReport {
@@ -144,6 +149,8 @@ export interface StatusReport {
   /** How many of Impact's models (with tools) the engine offers; 0 before the catalogue was read. */
   readonly models: number
   readonly keepAwake: { readonly mode: KeepAwakeMode; readonly held: boolean }
+  /** The Code replica's host (`zero/ZeroHost.ts`); absent before the engine is up. */
+  readonly zero?: ZeroState | undefined
   readonly message?: string | undefined
 }
 
@@ -160,6 +167,8 @@ export interface RunOptions {
   readonly keepAwake?: KeepAwakeMode | undefined
   /** Where the engine's own log lines go (the daemon's log file); stderr when absent. */
   readonly writeLog?: ((line: string) => void) | undefined
+  /** The Code replica synced into the browser (`zero/ZeroHost.ts`): on by default. */
+  readonly zero?: boolean | undefined
 }
 
 /** How often `busy` keep-awake looks at the sessions. */
@@ -255,12 +264,26 @@ export const runDaemon = Effect.fn("runDaemon")(function* (options: RunOptions) 
         writeLog: options.writeLog,
       }),
     )
+    const engine = Context.get(engineContext, Engine)
+    // The Zero host needs the server's session hub, and the server announces and notifies the Zero host.
+    let zero: ZeroHost | undefined
     const server = yield* makeCodeServer({
-      engine: Context.get(engineContext, Engine),
+      engine,
       daemonVersion: pkg.version,
       roots: options.roots ?? [homedir()],
       dataDir: options.dataDir,
+      capabilities: () => zero?.capabilities ?? [],
+      onSessionChanged: (sessionId) => zero?.touch(sessionId) ?? Effect.void,
     })
+    const zeroHost = yield* startZeroHost({
+      enabled: options.zero ?? true,
+      dataDir: options.dataDir,
+      engine,
+      hub: server.hub,
+      allows: server.workspace.allows,
+      state: server.state,
+    })
+    zero = zeroHost
 
     const keepAwakeMode = options.keepAwake ?? "busy"
     const keepAwake = yield* makeKeepAwake(
@@ -270,6 +293,7 @@ export const runDaemon = Effect.fn("runDaemon")(function* (options: RunOptions) 
     live = () => ({
       models: catalog.current().length,
       keepAwake: { mode: keepAwakeMode, held: keepAwake.held() },
+      zero: zeroHost.state(),
     })
     if (keepAwakeMode === "busy") {
       yield* Effect.sync(() =>
@@ -277,12 +301,13 @@ export const runDaemon = Effect.fn("runDaemon")(function* (options: RunOptions) 
       ).pipe(Effect.repeat(Schedule.spaced(BUSY_POLL)), Effect.forkScoped)
     }
 
-    const fetchGrant = hostGrants(api, machine)
+    const fetchGrant = hostGrants(api, machine, () => zeroHost.capabilities)
     const connector = yield* makeConnector({
       machineId: machine.machineId,
       keyPair: machine.keyPair,
       fetchGrant,
-      serve: options.serve ?? server.serve,
+      serve:
+        options.serve ?? ((connection) => zeroHost.serve(connection).pipe(Effect.andThen(server.serve(connection)))),
       settings: options.settings,
       onState: (relay) => {
         if (status.state === "revoked") return update({ relay })

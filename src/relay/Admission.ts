@@ -9,6 +9,7 @@ import { Effect, Schema, type Scope } from "effect"
 import type { Socket } from "effect/socket"
 import { type Jwks, verifyAdmission } from "../channel/index.ts"
 import { acceptRpcSocket, type ChannelError, type SecureChannel, refuseAdmission } from "../channel/effect.ts"
+import { type FrameRouter, makeFrameRouter } from "./Frames.ts"
 
 /** A browser connection that passed admission: what a server of `CodeRpcs` runs on. */
 export interface AdmittedConnection {
@@ -22,6 +23,8 @@ export interface AdmittedConnection {
   readonly channel: SecureChannel
   /** Succeeds once the channel closes or fails a record. */
   readonly ended: Effect.Effect<ChannelError>
+  /** The channel's tagged records that are not RPC (Zero's, `Frames.ts`); absent on connections tests make by hand. */
+  readonly frames?: FrameRouter | undefined
 }
 
 export class AdmissionRefused extends Schema.TaggedError<AdmissionRefused>()("AdmissionRefused", {
@@ -45,7 +48,8 @@ export const admit = Effect.fnUntraced(function* (
   channel: SecureChannel,
   context: AdmissionContext,
 ): Effect.fn.Return<AdmittedConnection, AdmissionRefused, Scope.Scope> {
-  const accepted = yield* acceptRpcSocket(channel).pipe(
+  const frames = makeFrameRouter()
+  const accepted = yield* acceptRpcSocket(channel, { onFrame: frames.dispatch }).pipe(
     Effect.mapError(() => new AdmissionRefused({ connectionId: context.connectionId, reason: "no_hello" })),
   )
   const check = yield* Effect.promise(() =>
@@ -66,5 +70,6 @@ export const admit = Effect.fnUntraced(function* (
     socket: accepted.socket,
     channel,
     ended: accepted.ended,
+    frames,
   }
 })

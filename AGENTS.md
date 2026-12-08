@@ -109,6 +109,40 @@ N and N−1 talk to the same daemon.
 - `seq` semantics (per-session, durable, contiguous) and the replay order (durable after `after`, then `Synced`, then
   live) never change.
 
+## Zero: the Code replica (`src/zero/`, `src/storage/`)
+
+The daemon replicates its Code data (projects, workspaces, sessions, messages and parts, pending asks, git status,
+terminals) into the browser with Zero, a port of Impact Desktop's host (Apache-2.0, `NOTICE`). The web keeps an
+IndexedDB replica per machine and paints from it at once; the Zero schema and named queries are the contract's
+(`src/protocol/contract/zero/`, a byte copy like the rest).
+
+- **Writes**: `CodeStore` (`src/storage/CodeStore.ts`, bun:sqlite at `<data>/zero/code.db`, 0700) holds the rows and
+  a changelog its triggers fill. `ZeroWriter` projects every `CodeEnvelope` into it (`Projection.ts`, the durable
+  half of the web's thread reducer), mirrors the registry (`server/State.ts`'s `subscribe`: projects, workspaces,
+  terminals; a session sits in the registry's workspace holding its folder, else in its folder's own), backfills
+  from the engine's log at start and polls git. Nothing else writes it.
+- **Serving**: `ZeroCache.ts` runs zero-cache in this process (`SINGLE_PROCESS`), its CVR and change databases in
+  PGlite behind pglite-socket, upstream a custom change source fed by the changelog (`ZeroChangeSource.ts`), named
+  queries answered in process (`ZeroHttp.ts`). `ZeroBridge.ts` carries each browser's Zero websocket over the Noise
+  channel (`ZeroFrames.ts` frames 0x20–0x23, text and binary messages): only `/sync/v*/connect`, at most 16 streams.
+- **No TCP, no egress**: zero-cache's listeners, PGlite, the change source and the bridge use Unix sockets only (a
+  socket directory in `<data>/zero/run`, or a short one in `/tmp` when that path is too long); the query endpoint is
+  an in-process `fetch` of `http://zero-query.impactd.invalid`. `patches/@rocicorp%2Fzero@1.12.0.patch` (each hunk
+  marked `PATCH(impact)`) turns off its telemetry, OpenTelemetry and `.env` loading, keeps it off the daemon's
+  command line and `process.exit`, and adds the Unix-socket paths. A Zero upgrade re-checks every hunk and runs
+  `bun run egress`.
+- **Native parts**: zero-cache's SQLite is the bedrock branch over bun:ffi (`vendor/zero-sqlite3-ffi`, an override of
+  `@rocicorp/zero-sqlite3`; its README lists the API it covers). `bun run build:zero-native` builds the library per
+  target with a pinned zig (`scripts/install-zig.sh`) and the initdb'd PGlite data directory; `scripts/build.ts`
+  embeds both, PGlite's wasm and data, the write worker (a second entrypoint) and zero-cache's workers.
+- **On by default** (`impactd run --zero off` turns it off); off on Windows. A failure never stops the daemon: the
+  host restarts zero-cache three times, then stays `failed` (`impactd status`); meanwhile the bridge closes Zero
+  streams with 1013 (try again later) and RPCs serve as before. The replica is derived data: a changed store (`replica.fingerprint`)
+  or a gap in the changelog makes zero-cache resync from scratch.
+- **Two releases at once**: the replica's tables and columns follow the contract's rule, additions only; the
+  web's client reads an older daemon's rows (new columns optional). A new table or column is added to the contract's
+  schema, then written here.
+
 ## Builds and tests
 
 - `bun run typecheck`, `bun test` (unit + one real agent turn against `test/mock-v1.ts`, a mock that streams exactly

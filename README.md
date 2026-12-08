@@ -13,11 +13,16 @@ browser (impact-relay.com/code) ──WSS──▶ relay (Cloudflare Worker + Du
                                                                                   embedded engine (opencode 2.4.3)
 ```
 
-- **One binary** (`bun build --compile`): Bun, Effect 4.1.7 and the engine, for linux-x64, linux-arm64, darwin-x64,
-  darwin-arm64 and windows-x64 (155–185 MiB each, ≈ 47–60 MiB zstd).
+- **One binary** (`bun build --compile`): Bun, Effect 4.1.7, the engine and the Zero host, for linux-x64, linux-arm64,
+  darwin-x64, darwin-arm64 and windows-x64 (155–185 MiB each before the Zero host, which adds about 60 MiB; Windows
+  has no Zero host).
 - **Engine**: opencode embedded as a library (`@opencode/sdk`, MIT), behind our own protocol (the `CodeEvent` /
   `CodeRpcs` contract in `src/protocol/contract`), so it can be replaced.
-- **Only outbound connections**: inference (and the model list) and the relay. Nothing listens on a port.
+- **Only outbound connections**: inference (and the model list) and the relay. Nothing listens on a port: the
+  embedded zero-cache and PGlite talk over Unix sockets in the state directory.
+- **The Code replica**: sessions, transcripts, asks and git status are synced into the browser with Zero
+  (rocicorp), over the same end-to-end channel, so the web app paints a machine's sessions at once from its own
+  replica (`AGENTS.md`, "Zero"; `--zero off` turns it off).
 - **The machine key** is fetched from Impact with the machine token at start, lives in memory only, and is added by
   the daemon's fetch to inference requests only. See `AGENTS.md`.
 
@@ -47,6 +52,10 @@ browser (impact-relay.com/code) ──WSS──▶ relay (Cloudflare Worker + Du
   agent runs a shell command with a PTY, opens a terminal and reads its output, idles 5.5 minutes and stops, in a network namespace that
   records every connection attempt (DNS, TCP, UDP, ICMP, listening sockets). It passes only with none besides the mocked
   `/v1`, API and relay, and only when its self-test shows the observer sees each kind of attempt.
+- The Code replica (`--zero on|off`, on by default): zero-cache with PGlite inside the daemon, fed by the session
+  events and the project registry, read by the browser's Zero client through the relay (`test/zero-smoke.test.ts`,
+  and the deny-all check's `replica` phase). It costs about 160–180 MiB of RSS and is ready 1.3 s (2.1 s on the first
+  start) after launch.
 
 Not yet: auto-update (a new version comes with a new CLI), signing and notarization, macOS
 and Windows runs (built, not executed in CI), a keychain for the machine token.
@@ -96,6 +105,8 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin ./out/impactd-linux-x64 run   # logs to ~
 | `src/models.ts`                | Impact's models with tools (`/v1/models`), offered by the engine              |
 | `src/keepawake.ts`             | keep-awake: caffeinate / systemd-inhibit / SetThreadExecutionState            |
 | `src/logs.ts`                  | `~/.impactd/logs/impactd.log`, rotated by size                                |
+| `src/zero/`, `src/storage/`    | the Code replica: store, projection, zero-cache, the channel's Zero bridge    |
+| `vendor/zero-sqlite3-ffi/`     | zero-cache's SQLite (bedrock) over bun:ffi; `bun run build:zero-native`       |
 | `src/protocol/contract/`       | `CodeEvent`, `CodeRpcs`, …: byte copy of the monorepo's contract (never edit) |
 | `src/protocol/fromOpencode.ts` | opencode events → `CodeEvent` envelopes (the daemon's own)                    |
 | `src/channel/`                 | Noise NK channel + Effect RPC bridge: byte copy of `packages/code-channel`    |

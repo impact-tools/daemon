@@ -16,12 +16,17 @@
  *   matches nothing (an opencode bump must be looked at, not silently shipped);
  * - stubs the Claude Agent SDK and the iroh machine link (Impact has its own relay);
  * - pins the target's native libraries (@parcel/watcher, fff, bun-pty), otherwise all 8-9 builds get embedded;
- * - leaves out the persistent-PTY Rust helper (@opencode/pty): shells spawn plain processes, terminals use bun-pty.
+ * - leaves out the persistent-PTY Rust helper (@opencode/pty): shells spawn plain processes, terminals use bun-pty;
+ * - embeds the Zero host's files (`src/zero/ZeroAssets.ts`: the PGlite data archive, PGlite's wasm and data; the
+ *   target's bedrock SQLite for the `vendor/zero-sqlite3-ffi` shim, `bun run build:zero-native`), loads zero-cache's
+ *   in-process workers by name instead of by file URL, and adds its write worker (a `worker_threads` Worker) as a second
+ *   entrypoint. Windows has no bedrock SQLite: there the Zero host is a stub (Zero is off).
  */
 import type { BunPlugin } from "bun"
 import { createHash } from "node:crypto"
-import { readFileSync, writeFileSync } from "node:fs"
+import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
+import { libraryPath, PGDATA_ARCHIVE, ZERO_TARGETS, type ZeroTarget } from "./build-zero-native.ts"
 
 const root = path.resolve(import.meta.dir, "..")
 /** The release targets: every OS and CPU the CLI installs impactd on (Windows on arm64 is not one). */
@@ -72,6 +77,14 @@ const build = async (target: string) => {
       "export const available = false; export async function resolveBinary(){ throw new Error('Persistent PTYs are unavailable in impactd') }",
   }
   const seen = new Set<string>()
+  const zeroOn = target in ZERO_TARGETS
+  const zeroLib = zeroOn ? libraryPath(target as ZeroTarget) : null
+  for (const file of zeroLib === null ? [] : [zeroLib, PGDATA_ARCHIVE]) {
+    if (!existsSync(file))
+      throw new Error(`${target}: ${path.relative(root, file)} is missing: run bun run build:zero-native`)
+  }
+  const zeroCache = path.join(root, "node_modules/@rocicorp/zero/out/zero-cache/src")
+  const pgliteDist = path.join(root, "node_modules/@electric-sql/pglite/dist")
 
   const plugin: BunPlugin = {
     name: "impactd-opencode",
@@ -111,12 +124,103 @@ const build = async (target: string) => {
           contents: patched.replace(/require\(`\.\.\/rust-pty\/target\/release\/[^`]*`\)/g, "undefined"),
         }
       })
+      // --- the Zero host (src/zero/)
+      b.onLoad({ filter: /[/\\]src[/\\]zero[/\\]ZeroAssets\.ts$/ }, () => ({
+        loader: "ts",
+        contents: zeroOn
+          ? [
+              `import pgdata from ${JSON.stringify(PGDATA_ARCHIVE)} with { type: "file" };`,
+              `import wasm from ${JSON.stringify(path.join(pgliteDist, "pglite.wasm"))} with { type: "file" };`,
+              `import data from ${JSON.stringify(path.join(pgliteDist, "pglite.data"))} with { type: "file" };`,
+              `import bedrock from ${JSON.stringify(zeroLib)} with { type: "file" };`,
+              "export const pgdataArchive: string = pgdata;",
+              "export const bedrockLibrary: string = bedrock;",
+              "export const loadPgliteAssets = async () => ({",
+              "  pgliteWasmModule: await WebAssembly.compile(await Bun.file(wasm).arrayBuffer()),",
+              "  fsBundle: Bun.file(data),",
+              "});",
+            ].join("\n")
+          : 'export const pgdataArchive = ""; export const bedrockLibrary = ""; export const loadPgliteAssets = async () => ({});',
+      }))
+      // zero-cache's OpenTelemetry and anonymous telemetry, off by the patch: not in the binary at all (≈ 60 MiB of
+      // exporters and auto-instrumentations, and no exporter left to reach the network).
+      b.onLoad({ filter: /zero-cache[/\\]src[/\\]server[/\\]otel-start\.js$/ }, () => ({
+        loader: "js",
+        contents: "export function startOtelAuto() {}",
+      }))
+      b.onLoad({ filter: /zero-cache[/\\]src[/\\]server[/\\]anonymous-otel-start\.js$/ }, () => ({
+        loader: "js",
+        contents: [
+          "recordConnectionAttempted",
+          "recordConnectionSuccess",
+          "recordMutation",
+          "recordQuery",
+          "recordRowsSynced",
+          "setActiveClientGroupsGetter",
+          "setActiveUsersGetter",
+          "startAnonymousTelemetry",
+        ]
+          .map((name) => `export function ${name}() {}`)
+          .join("\n"),
+      }))
+      // zero-cache's query analysis pretty-prints through oxfmt (a native addon impactd never calls): text as is.
+      b.onLoad({ filter: /ast-to-zql[/\\]src[/\\]format\.js$/ }, () => ({
+        loader: "js",
+        contents: "export async function formatOutput(content) { return content }",
+      }))
+      if (!zeroOn) {
+        b.onLoad({ filter: /[/\\]src[/\\]zero[/\\]ZeroCache\.ts$/ }, () => ({
+          loader: "ts",
+          contents:
+            "export const startZeroCache = async () => { throw new Error('Zero is not available on this platform') }",
+        }))
+      }
+      if (zeroLib !== null) {
+        // zero-cache's single-process mode imports each worker by its file URL: by name here.
+        b.onLoad({ filter: /zero-cache[/\\]src[/\\]types[/\\]processes\.js$/ }, (args) => {
+          const src = readFileSync(args.path, "utf8")
+          const workers = [
+            "main",
+            "change-streamer",
+            "replicator",
+            "syncer",
+            "reaper",
+            "mutator",
+            "serving-checkpointer",
+            "shadow-syncer",
+            "slot-keeper",
+          ]
+          const table = workers
+            .map((name) => `${JSON.stringify(name)}: () => import("../server/${name}.js")`)
+            .join(",\n")
+          const patched = src.replace("import(moduleUrl.href)", "__impactdWorker(moduleUrl.href)")
+          if (patched === src) throw new Error("zero-cache childWorker import not found")
+          return {
+            loader: "js",
+            contents: `${patched}\nconst __impactdWorkers = {\n${table}\n};\nfunction __impactdWorker(href) {\n  const name = href.slice(href.lastIndexOf("/") + 1).replace(/\\.(js|ts)$/, "");\n  const load = __impactdWorkers[name];\n  if (load === undefined) throw new Error("zero-cache worker not bundled: " + name);\n  return load();\n}\n`,
+          }
+        })
+        // The write worker is a worker_threads Worker: a second entrypoint, which the binary finds by its path from the
+        // build's root (the entrypoints' common directory, the checkout).
+        b.onLoad({ filter: /zero-cache[/\\]src[/\\]services[/\\]replicator[/\\]write-worker-client\.js$/ }, (args) => {
+          const src = readFileSync(args.path, "utf8")
+          const patched = src.replace(
+            "new Worker(WRITE_WORKER_URL)",
+            `new Worker(${JSON.stringify(`./${path.relative(root, path.join(zeroCache, "services/replicator/write-worker.js")).replaceAll("\\", "/")}`)})`,
+          )
+          if (patched === src) throw new Error("zero-cache write worker not found")
+          return { loader: "js", contents: patched }
+        })
+      }
     },
   }
 
   const started = performance.now()
   const result = await Bun.build({
-    entrypoints: [path.join(root, "src/main.ts")],
+    entrypoints: [
+      path.join(root, "src/main.ts"),
+      ...(zeroOn ? [path.join(zeroCache, "services/replicator/write-worker.js")] : []),
+    ],
     plugins: [plugin],
     format: "esm",
     minify: true,

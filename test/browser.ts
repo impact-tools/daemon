@@ -3,9 +3,12 @@
  * to the daemon's key, send the hello with an admission, then call RPCs: a small `EchoRpcs` group that the daemon side
  * serves with {@link serveEcho} (the connector's own tests), or the daemon's `CodeRpcs` ({@link codeThroughRelay}).
  */
-import { type Duration, Effect, Exit, Layer, Schema, type Scope } from "effect"
+import { Zero } from "@rocicorp/zero"
+import { type Duration, Effect, Exit, Fiber, Layer, Schema, type Scope } from "effect"
 import { Rpc, RpcClient, type RpcClientError, RpcGroup, RpcServer } from "effect/rpc"
 import { CodeRpcs } from "../src/protocol/contract/CodeRpcs.ts"
+import { ZeroSocketMux } from "../src/protocol/contract/ZeroFrames.ts"
+import { codeZeroSchema } from "../src/protocol/contract/zero/schema.ts"
 import {
   CodeRpcSerialization,
   layerClientProtocol,
@@ -78,3 +81,56 @@ export const echoThroughRelay = (options: BrowserOptions, text: string) =>
   )
 
 export const succeeded = <A>(exit: Exit.Exit<A, unknown>) => (Exit.isSuccess(exit) ? exit.value : undefined)
+
+export type CodeZero = Zero<typeof codeZeroSchema>
+
+/**
+ * A browser's Zero client for the machine's Code replica (`zero.v1`), its socket on the channel's Zero streams (the
+ * web's `CodeZeroProvider`, in memory). `close` ends the client and the connection.
+ */
+export const zeroThroughRelay = async (options: BrowserOptions, userId: string) => {
+  const ready = Promise.withResolvers<CodeZero>()
+  const connection = Effect.runFork(
+    Effect.gen(function* () {
+      const transport = yield* RelayTransport.dialRelay(options.relayUrl, options.ticket)
+      const { openClient } = yield* SecureChannelFactory
+      const channel = yield* openClient({
+        transport,
+        machineId: options.machineId,
+        connectionId: options.cid,
+        daemonPublicKey: options.daemonPublicKey,
+      })
+      let sending = Promise.resolve()
+      const mux = new ZeroSocketMux((record) => {
+        sending = sending.then(() => Effect.runPromise(channel.send(record.buffer).pipe(Effect.ignore)))
+        return true
+      })
+      yield* makeClientRpcSocket(channel, {
+        admission: options.admission,
+        onFrame: (frame) => mux.receive(frame.tag, frame.data),
+      })
+      ready.resolve(
+        new Zero({
+          userID: `code-${userId}`,
+          cacheURL: "https://code.zero.invalid",
+          schema: codeZeroSchema,
+          kvStore: "mem",
+          createWebSocket: (url: string, protocol: string) => mux.open(url, protocol) as unknown as WebSocket,
+        } as never) as unknown as CodeZero,
+      )
+      return yield* Effect.never
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(SecureChannelFactory.layer),
+      Effect.onExit((exit) => Effect.sync(() => ready.reject(new Error(`the Zero connection ended: ${exit._tag}`)))),
+    ),
+  )
+  const zero = await ready.promise
+  return {
+    zero,
+    close: async () => {
+      await zero.close()
+      await Effect.runPromise(Fiber.interrupt(connection))
+    },
+  }
+}

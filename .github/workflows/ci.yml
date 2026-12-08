@@ -49,6 +49,9 @@ jobs:
           wanted="$(jq -r .dependencies.effect package.json)"
           echo "bun pm ls: ${listed:-none}; installed: ${installed:-none}; package.json: $wanted"
           [ "$listed" = "effect@$wanted" ] && [ "$installed" = "$wanted" ] || { echo "::error::expected exactly one effect@$wanted"; exit 1; }
+      # The Zero host's native inputs (AGENTS.md "Zero"): every target's bedrock SQLite (a pinned zig) and the PGlite data.
+      - name: Zero native
+        run: ZIG="$(scripts/install-zig.sh "$RUNNER_TEMP")" bun run build:zero-native --all
       - name: Typecheck
         run: bun run typecheck
       - name: Test
@@ -82,6 +85,8 @@ jobs:
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
       - name: Install
         run: bun install --frozen-lockfile --os='*' --cpu='*'
+      - name: Zero native
+        run: ZIG="$(scripts/install-zig.sh "$RUNNER_TEMP")" bun run build:zero-native bun-linux-x64
       - name: Build linux-x64
         run: bun scripts/build.ts bun-linux-x64
       - name: Deny-all check

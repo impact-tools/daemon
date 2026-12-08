@@ -4,7 +4,7 @@
  *   impactd info                         versions
  *   impactd login [--token] [--api URL]  register this machine (device flow, or a join token read from the terminal)
  *   impactd logout                       stop the daemon and delete this machine's credentials (revoke it on the web)
- *   impactd run [--model ID] [--keep-awake busy|always|off] [--log file|stderr]
+ *   impactd run [--model ID] [--keep-awake busy|always|off] [--zero on|off] [--log file|stderr]
  *                                        the daemon: inference key in memory, engine, relay; until `stop`. It logs to
  *                                        <data>/logs/impactd.log (rotated), not to stderr, unless `--log stderr`
  *   impactd status [--json]              what the running daemon reports, through its control socket
@@ -145,19 +145,39 @@ const run = Command.make(
       Flag.withDefault("file"),
       Flag.withDescription("Log to <data>/logs/impactd.log (rotated) or to stderr"),
     ),
+    zero: Flag.Literals("zero", ["on", "off"]).pipe(
+      Flag.withDefault("on"),
+      Flag.withDescription(
+        "Sync the Code replica (sessions, transcripts, asks, git status) into the browser with Zero",
+      ),
+    ),
   },
-  Effect.fn("run")(function* (flags) {
-    const daemon = (writeLog?: (line: string) => void) =>
-      exitOnLoginRequired(runDaemon({ dataDir: flags.data, model: flags.model, keepAwake: flags.keepAwake, writeLog }))
-    if (flags.log === "stderr") return yield* daemon().pipe(Effect.provide(stderrLogger))
-    // The log file only, never stderr as well: the CLI's launcher keeps stderr in impactd.console.log for what is
-    // printed when the daemon can't start (exit 78's message goes there through `Console.error`).
-    const file = yield* Effect.acquireRelease(
-      Effect.sync(() => openLogFile(flags.data)),
-      (file) => Effect.sync(() => file.close()),
-    )
-    return yield* daemon(file.write).pipe(Effect.provide(Logger.layer([fileLogger(file)])))
-  }, Effect.scoped),
+  Effect.fn("run")(
+    function* (flags) {
+      const daemon = (writeLog?: (line: string) => void) =>
+        exitOnLoginRequired(
+          runDaemon({
+            dataDir: flags.data,
+            model: flags.model,
+            keepAwake: flags.keepAwake,
+            zero: flags.zero === "on",
+            writeLog,
+          }),
+        )
+      if (flags.log === "stderr") return yield* daemon().pipe(Effect.provide(stderrLogger))
+      // The log file only, never stderr as well: the CLI's launcher keeps stderr in impactd.console.log for what is
+      // printed when the daemon can't start (exit 78's message goes there through `Console.error`).
+      const file = yield* Effect.acquireRelease(
+        Effect.sync(() => openLogFile(flags.data)),
+        (file) => Effect.sync(() => file.close()),
+      )
+      return yield* daemon(file.write).pipe(Effect.provide(Logger.layer([fileLogger(file)])))
+    },
+    Effect.scoped,
+    // Every finalizer has run and the log is written; zero-cache leaves a few internal sockets open after it drains,
+    // so the process ends here instead of waiting for an event loop that never empties.
+    Effect.andThen(Effect.sync(() => process.exit(0))),
+  ),
 ).pipe(Command.withDescription("Run the daemon until `impactd stop`"))
 
 /** Polls the control socket until the daemon is gone (at most 30 s). */

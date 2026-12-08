@@ -10,6 +10,8 @@
  *   session  a browser through the relay: `Info`; `TerminalOpen`, refused while the terminal is off (0.1.0), opened
  *            and closed once `Info` announces `terminal.v1`; a session whose agent runs a shell command (asked, allowed
  *            once) that opens a PTY; the Changes tab (`VcsStatus`, `VcsDiff`)
+ *   replica  a browser's Zero client syncs that session's rows from the daemon's zero-cache over the channel (`zero.v1`;
+ *            zero-cache and PGlite run inside the daemon, on Unix sockets only)
  *   idle     nothing connected for `EGRESS_IDLE_SECONDS` (330 by default: past a 5-minute poller, such as the model
  *            catalogue fetch the spike saw every 300 s with the defaults)
  *   stop     `impactd stop`
@@ -21,7 +23,8 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { askHash, Capability } from "../../src/protocol/contract/Capabilities.ts"
 import type { CodeEnvelope, SessionId } from "../../src/protocol/contract/CodeEvent.ts"
-import { type BrowserOptions, codeThroughRelay } from "../browser.ts"
+import { codeQueries } from "../../src/protocol/contract/zero/queries.ts"
+import { type BrowserOptions, codeThroughRelay, zeroThroughRelay } from "../browser.ts"
 import type { CodeClient } from "../code-client.ts"
 import { startMockApi } from "../mock-api.ts"
 import { startMockRelay } from "../mock-relay.ts"
@@ -120,6 +123,20 @@ try {
   if (Exit.isFailure(session)) throw new Error(`the session through the relay failed: ${String(session.cause)}`)
   console.log(`scenario: ${JSON.stringify(session.value)}`)
 
+  phase("replica")
+  check("Info announces zero.v1", session.value.capabilities.includes(Capability.zero), session.value.capabilities)
+  const replica = await zeroThroughRelay(await browser(), "user_egress")
+  try {
+    const view = replica.zero.materialize(codeQueries.sessions.byId({ id: session.value.sessionId }))
+    let synced: { readonly title: string; readonly parts: ReadonlyArray<unknown> } | undefined
+    view.addListener((row) => void (synced = row as typeof synced))
+    await until("the session's rows in the browser's replica", () => (synced?.parts.length ?? 0) > 0, 60_000)
+    check("the replica has the session", synced?.title === "egress", synced?.title)
+    view.destroy()
+  } finally {
+    await replica.close()
+  }
+
   phase("idle", { seconds: IDLE_SECONDS })
   const idleEnds = Date.now() + IDLE_SECONDS * 1000
   while (Date.now() < idleEnds) {
@@ -213,5 +230,5 @@ async function agentTurn(client: CodeClient) {
   check("the turn succeeded", of("TurnEnded").at(-1)?.outcome === "succeeded", of("TurnEnded").at(-1))
   const vcs = await run(client.VcsStatus({ directory: project }))
   await run(client.VcsDiff({ directory: project }))
-  return { capabilities: info.capabilities, tty, changedFiles: vcs.files.length }
+  return { capabilities: info.capabilities, sessionId: created.id, tty, changedFiles: vcs.files.length }
 }

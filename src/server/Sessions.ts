@@ -16,7 +16,7 @@
  * queue overflowed), the hub subscribes again, catches every mapper up from the durable log and takes the open
  * permission asks from the engine's own list.
  */
-import { Deferred, Effect, Exit, PubSub, Semaphore, Stream } from "effect"
+import { Deferred, Effect, Exit, PubSub, type Scope, Semaphore, Stream } from "effect"
 import type { CodeEngineShape, SessionMapper } from "../engine.ts"
 import type { CodeEnvelope } from "../protocol/contract/CodeEvent.ts"
 import { SessionNotFound } from "../protocol/contract/CodeRpcs.ts"
@@ -36,6 +36,11 @@ export interface SessionHub {
   readonly known: (sessionId: string) => SessionMapper | undefined
   /** Every mapper this process holds. */
   readonly all: () => ReadonlyArray<readonly [string, SessionMapper]>
+  /**
+   * Every session's envelopes from now on, durable and live, as the hub publishes them (no replay, no `Synced`): the
+   * subscription starts when this runs, the stream reads it (the Zero replica's writer, `zero/ZeroWriter.ts`).
+   */
+  readonly subscribe: Effect.Effect<Stream.Stream<CodeEnvelope>, never, Scope.Scope>
 }
 
 /** Builds the hub and starts its reader; the reader stops with the scope. */
@@ -163,5 +168,8 @@ export const makeSessionHub = Effect.fnUntraced(function* (engine: CodeEngineSha
     mapper: (sessionId) => lock.withPermit(ensure(sessionId)),
     known: (sessionId) => mappers.get(sessionId),
     all: () => [...mappers.entries()],
+    subscribe: PubSub.subscribe(pubsub).pipe(
+      Effect.map((subscription) => Stream.fromSubscription(subscription).pipe(Stream.map((item) => item.envelope))),
+    ),
   } satisfies SessionHub
 })

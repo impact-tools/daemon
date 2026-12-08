@@ -14,6 +14,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { logPath } from "../src/logs.ts"
+import { Capability } from "../src/protocol/contract/Capabilities.ts"
 import { capabilities } from "../src/server/CodeServer.ts"
 import { codeThroughRelay, succeeded } from "./browser.ts"
 import { type MockApi, startMockApi } from "./mock-api.ts"
@@ -105,7 +106,7 @@ describe("impactd run", () => {
         { relayUrl: relay.url, machineId: machine.machineId, daemonPublicKey: machine.publicKey, ...tickets },
         (client) => client.Info(),
       )
-      expect(succeeded(info)?.capabilities).toEqual(capabilities(true))
+      expect(succeeded(info)?.capabilities).toEqual([...capabilities(true), Capability.zero])
 
       // Impact's models with tools are offered (not the image model), and keep-awake holds only during a turn.
       expect(report.models).toBe(2)

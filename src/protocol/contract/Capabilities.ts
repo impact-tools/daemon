@@ -38,6 +38,11 @@ export const Capability = {
   jobs: "jobs.v1",
   /** `MachineConfigGet/Set`. */
   config: "config.v1",
+  /**
+   * The Code replica: the daemon hosts a zero-cache with `zero/schema.ts` and answers the queries of
+   * `zero/queries.ts`, over the channel's Zero frames (`ZeroFrames.ts`). Without it the web reads the RPCs.
+   */
+  zero: "zero.v1",
 } as const;
 export type Capability = (typeof Capability)[keyof typeof Capability];
 

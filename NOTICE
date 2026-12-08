@@ -7,11 +7,21 @@ src/channel/ is a copy of Impact's code-channel package, which contains code der
 Paseo (https://github.com/getpaseo/paseo), Copyright (c) 2025-present Mohamed Boudra, Apache License 2.0. Its notice
 and the license text are in src/channel/NOTICE and src/channel/LICENSE-APACHE-2.0.
 
+src/zero/, src/storage/CodeStore.ts and vendor/zero-sqlite3-ffi/ are ported from Impact Desktop's Zero host (same
+Paseo fork and license as above): the change source, the query endpoint, zero-cache's embedding, the websocket bridge,
+the PGlite session guard and the bun:ffi stand-in for @rocicorp/zero-sqlite3, adapted to impactd.
+
 The released binaries (impactd-<os>-<arch>) are built with `bun build --compile` and contain:
 - the Bun runtime (https://bun.sh), MIT License, Copyright (c) Oven, with the third-party components it lists at
   https://bun.sh/docs/project/licensing (among them WebKit's JavaScriptCore, LGPL-2.1, and its own build of it at
   https://github.com/oven-sh/WebKit);
 - Effect (https://github.com/Effect-TS/effect), MIT License, Copyright (c) 2023-present Effectful Technologies Inc.;
 - the noble cryptography libraries (https://paulmillr.com/noble/), MIT License, Copyright (c) Paul Miller;
+- Zero (https://github.com/rocicorp/mono), Apache License 2.0, Copyright (c) Rocicorp, LLC, with zero-cache's
+  dependencies as its package declares them; patches/@rocicorp%2Fzero@1.12.0.patch modifies it;
+- PGlite (https://github.com/electric-sql/pglite), Apache License 2.0 (PostgreSQL License for the Postgres it
+  contains), Copyright (c) ElectricSQL, and pglite-socket, same license;
+- the bedrock branch of SQLite (https://sqlite.org), public domain, from the @rocicorp/zero-sqlite3 package;
+- ws (https://github.com/websockets/ws), MIT License, Copyright (c) Einar Otto Stangvik and contributors;
 - opencode's dependencies as its packages declare them, among them @parcel/watcher (MIT), fff (MIT) and bun-pty (MIT),
   each with the native library for the binary's platform.
