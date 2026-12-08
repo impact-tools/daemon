@@ -27,6 +27,8 @@ export interface MockRequest {
   readonly tools?: ReadonlyArray<string>
   /** The `model` a chat request named. */
   readonly model?: string
+  /** A chat request's messages as text, system prompt and instructions included. */
+  readonly context?: string
 }
 
 /** A row of the mock's `GET /v1/models` (the fields impactd reads of Impact's OpenAI-shaped list). */
@@ -145,6 +147,7 @@ export const startMockV1 = (options: {
           : { includeUsage: body.stream_options.include_usage }),
         tools: tools.map((t) => t.function.name),
         model: body.model,
+        context: body.messages.map((m) => text(m.content)).join("\n"),
       })
       const toolResults = body.messages.filter((m) => m.role === "tool")
       const lastUser = [...body.messages].reverse().find((m) => m.role === "user")

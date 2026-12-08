@@ -3,7 +3,8 @@
  * (`code-harness.ts`): projects and `impact.json`, worktrees (create, archive, unarchive), git with a local bare
  * remote (commit, push, pull, diff, discard, merges), files (write with a stale hash, watch), terminals (bytes and
  * exit), session history (fork, revert, delete; a deleted, archived or stopped session's asks closed, in `AsksPending`
- * and the replica's rows), commands, attachments and the machine's settings.
+ * and the replica's rows), commands, attachments and the machine's settings (the added instructions reaching a turn, a
+ * merged worktree archived by itself).
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { Effect, Exit, Scope, Stream } from "effect"
@@ -386,6 +387,57 @@ describe("workspace RPCs", () => {
     )
     await run(ref.client.MachineConfigSet({ config: { terminalEnabled: true, defaultMode: "ask" } }))
   })
+
+  test("machine settings: appendSystemPrompt reaches the next turns, and leaves them once cleared", async () => {
+    const marker = `APPENDED-${crypto.randomUUID().slice(0, 8)}`
+    let turns = 0
+    /** One turn in a new session: whether any of its model requests carried the marker. */
+    const carries = async () => {
+      const before = v1.requests.length
+      const session = await run(ref.client.SessionsCreate({ directory: project, title: `instructions ${++turns}` }))
+      await run(ref.client.SessionPrompt({ sessionId: session.id, clientMessageId: `i-${turns}`, text: "hello" }))
+      await run(booted.engine.waitIdle(session.id))
+      return v1.requests.slice(before).some((request) => request.context?.includes(marker) === true)
+    }
+    const set = await run(ref.client.MachineConfigSet({ config: { appendSystemPrompt: `Answer briefly. ${marker}` } }))
+    expect(set.appendSystemPrompt).toBe(`Answer briefly. ${marker}`)
+    await until("the instructions reached a turn", carries, 20_000)
+    const cleared = await run(ref.client.MachineConfigSet({ config: { appendSystemPrompt: "" } }))
+    expect(cleared.appendSystemPrompt).toBeUndefined()
+    await until("the instructions left the turns", async () => !(await carries()), 20_000)
+  }, 60_000)
+
+  test("machine settings: autoArchiveMerged archives a clean worktree whose branch was merged, nothing else", async () => {
+    const make = async (branch: string) => {
+      const made = await run(ref.client.WorkspaceCreate({ projectId, kind: "worktree", branch }))
+      await until("setup ran", () => existsSync(path.join(made.workspace.directory, "setup.txt")))
+      return made.workspace
+    }
+    const merged = await make("feature-merged")
+    const dirty = await make("feature-dirty")
+    const fresh = await make("feature-fresh")
+    for (const workspace of [merged, dirty]) {
+      writeFileSync(path.join(workspace.directory, `${workspace.branch}.txt`), "done\n")
+      git(workspace.directory, "add", "-A")
+      git(workspace.directory, "commit", "-q", "-m", `work on ${workspace.branch}`)
+      git(project, "merge", "-q", "--no-edit", workspace.branch!)
+    }
+    writeFileSync(path.join(dirty.directory, "notes.txt"), "not committed\n")
+    rmSync(path.join(fresh.directory, "setup.txt"))
+    const archivedAt = (id: string) => booted.server.state.workspace(id)?.archivedAt ?? null
+    await run(booted.server.refresh)
+    expect(archivedAt(merged.id)).toBeNull()
+    await run(ref.client.MachineConfigSet({ config: { autoArchiveMerged: true } }))
+    await run(booted.server.refresh)
+    expect(archivedAt(merged.id)).not.toBeNull()
+    expect(existsSync(merged.directory)).toBe(false)
+    expect(git(project, "branch", "--list", "feature-merged")).toContain("feature-merged")
+    // uncommitted work, and a branch never committed to (its tip is in the base), stay
+    expect(archivedAt(dirty.id)).toBeNull()
+    expect(archivedAt(fresh.id)).toBeNull()
+    expect(existsSync(fresh.directory)).toBe(true)
+    await run(ref.client.MachineConfigSet({ config: { autoArchiveMerged: false } }))
+  }, 60_000)
 
   test("removing the project keeps the files", async () => {
     await run(ref.client.ProjectRemove({ projectId }))

@@ -481,6 +481,37 @@ export const unpushed = (cwd: string, base: string | null) =>
     Effect.orElseSucceed(() => 0),
   )
 
+/** Whether `ref` is reachable from `target` (`git merge-base --is-ancestor`). */
+const isAncestor = (repo: string, ref: string, target: string) =>
+  exec(["git", "merge-base", "--is-ancestor", ref, target], repo).pipe(
+    Effect.map((ran) => ran.code === 0),
+    Effect.orElseSucceed(() => false),
+  )
+
+/**
+ * Whether the local branch `branch` was merged into `base` (as it is here, or its upstream as last fetched): the branch
+ * had commits of its own (a commit in its reflog, so one made from the base and never committed to is not "merged")
+ * and every one of them is in the base, by history (a merge or a fast-forward) or by patch (a rebase, or the squash of
+ * a single commit). Never fetches.
+ */
+export const mergedInto = Effect.fnUntraced(function* (repo: string, branch: string, base: string) {
+  if (branch === base) return false
+  const ref = `refs/heads/${branch}`
+  const reflog = yield* git(repo, ["reflog", "show", "--format=%gs", ref]).pipe(Effect.orElseSucceed(() => ""))
+  if (!reflog.split("\n").some((line) => /^(commit|cherry-pick|revert)\b/.test(line))) return false
+  const upstream = yield* git(repo, ["rev-parse", "--abbrev-ref", `refs/heads/${base}@{upstream}`]).pipe(
+    Effect.map((out) => out.trim() || null),
+    Effect.orElseSucceed(() => null),
+  )
+  for (const target of upstream === null ? [base] : [base, upstream]) {
+    if (yield* isAncestor(repo, ref, target)) return true
+    const cherry = yield* git(repo, ["cherry", target, ref]).pipe(Effect.orElseSucceed(() => ""))
+    const lines = cherry.split("\n").filter((line) => line.trim() !== "")
+    if (lines.length > 0 && lines.every((line) => line.startsWith("-"))) return true
+  }
+  return false
+})
+
 // --- pull requests (gh)
 
 const PR_FIELDS = "number,url,title,state,isDraft,baseRefName,headRefName,mergeable,statusCheckRollup"

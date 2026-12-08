@@ -12,7 +12,8 @@
  *   (`Workspace.ts`), else `PathRefused`.
  * - Session history (`session.v2`): delete, fork, revert/unrevert, commands, attachments (`Files.ts`).
  * - Projects and workspaces (`projects.v1`, `Projects.ts`): the registry and the git worktrees, in `State.ts`.
- * - Git and PRs (`git.v1`, `Git.ts`), file changes (`fs.v1`, `fs.write.v1`, `Files.ts`), jobs, machine settings.
+ * - Git and PRs (`git.v1`, `Git.ts`), file changes (`fs.v1`, `fs.write.v1`, `Files.ts`), jobs, machine settings
+ *   (`appendSystemPrompt` goes to the engine's instructions, `autoArchiveMerged` acts in the workspaces' re-read).
  * - Terminals (`terminal.v1`, `Terminals.ts`): on unless `MachineConfig.terminalEnabled` is false.
  * - `Info` announces what this daemon serves (`capabilities`).
  */
@@ -106,6 +107,8 @@ export interface CodeServer {
   readonly state: CodeState
   /** What `Info` announces right now: the one list the API is told too (`hostGrants` in `run.ts`). */
   readonly announced: () => ReadonlyArray<string>
+  /** Reads the workspaces' branches again now (as every {@link REFRESH_EVERY}), archiving merged ones when set to. */
+  readonly refresh: Effect.Effect<void>
 }
 
 /** Builds the server (and its session hub, whose reader runs with the scope). */
@@ -134,7 +137,10 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
   })
   const files = makeFiles(workspace)
   const attachments = makeAttachments(workspace, path.join(home, ".impact", "attachments"))
-  // workspaces' branches (and worktrees made outside the daemon), for the replicated rows
+  // the machine's added instructions, as the settings say now (they may have changed while the daemon was off)
+  yield* engine.setInstructions(state.config().appendSystemPrompt)
+  // workspaces' branches (and worktrees made outside the daemon), for the replicated rows; merged ones archived when
+  // the machine says so (`autoArchiveMerged`)
   yield* projects.refresh.pipe(Effect.repeat(Schedule.spaced(REFRESH_EVERY)), Effect.forkScoped)
   const defaultMode = () => state.config().defaultMode ?? options.permissionMode ?? "ask"
   /** A workspace folder a git RPC names, resolved inside the roots. */
@@ -334,7 +340,8 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
     WorkspaceArchive: ({ workspaceId }) => projects.archive(workspaceId),
     WorkspaceUnarchive: ({ workspaceId }) => projects.unarchive(workspaceId),
     MachineConfigGet: () => Effect.sync(() => projects.config()),
-    MachineConfigSet: ({ config }) => projects.setConfig(config),
+    MachineConfigSet: ({ config }) =>
+      projects.setConfig(config).pipe(Effect.tap((next) => engine.setInstructions(next.appendSystemPrompt))),
     GitBranches: ({ directory, query, remote, limit }) =>
       repo(directory).pipe(Effect.flatMap((cwd) => Git.branches(cwd, { query, remote, limit }))),
     GitDiff: ({ directory, mode, base, path }) =>
@@ -421,5 +428,5 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
       Effect.andThen(Effect.never),
     )
 
-  return { serve, hub, workspace, state, announced } satisfies CodeServer
+  return { serve, hub, workspace, state, announced, refresh: projects.refresh } satisfies CodeServer
 })

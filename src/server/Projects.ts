@@ -3,7 +3,9 @@
  * checkout as a workspace, and the git worktrees the daemon makes for it under the worktrees folder
  * (`MachineConfig.worktreesRoot`, by default `~/.impact/worktrees/<project>/<slug>`, which must lie inside the roots).
  * Archiving a worktree archives its sessions (and closes their asks), closes its terminals, runs the teardown of `impact.json` and removes the
- * folder (the branch stays); unarchiving makes the folder again on that branch. The rows live in `State.ts`.
+ * folder (the branch stays); unarchiving makes the folder again on that branch. With `MachineConfig.autoArchiveMerged`
+ * the periodic re-read (`refresh`) archives a clean worktree whose branch was merged into its base. The rows live in
+ * `State.ts`.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
@@ -82,6 +84,11 @@ const ANIMALS = [
   "dingo",
   "egret",
 ]
+/** Whether `child` lies inside the folder `parent`. */
+const isInside = (parent: string, child: string) => {
+  const relative = path.relative(path.resolve(parent), path.resolve(child))
+  return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative)
+}
 const pick = (list: ReadonlyArray<string>) => list[Math.floor(Math.random() * list.length)]!
 /** A generated branch and folder name: `brave-otter`. */
 export const mnemonic = () => `${pick(ADJECTIVES)}-${pick(ANIMALS)}`
@@ -294,6 +301,40 @@ export const makeProjects = (options: {
       )
   }
 
+  /** `WorkspaceArchive`: its sessions archived, its terminals closed, and a worktree's teardown run and folder removed. */
+  const archiveWorkspace = Effect.fnUntraced(function* (record: WorkspaceRecord) {
+    if (record.archivedAt !== null) return toWorkspaceRow(record)
+    yield* archiveSessions(record.directory, true)
+    yield* terminals.closeIn(record.directory)
+    if (record.kind === "worktree") {
+      const project = state.project(record.projectId)
+      yield* runTeardown(record)
+      const branch = yield* Git.currentBranch(record.directory)
+      yield* Git.removeWorktree(project?.directory ?? record.directory, record.directory)
+      return touchWorkspace(record, { archivedAt: Date.now(), branch: branch ?? record.branch })
+    }
+    return touchWorkspace(record, { archivedAt: Date.now() })
+  })
+
+  /**
+   * `MachineConfig.autoArchiveMerged`: a worktree whose branch was merged into the project's base (`Git.mergedInto`)
+   * is archived as `WorkspaceArchive` does, only while it has no uncommitted change. Only worktrees in the worktrees
+   * folder are: never the project's own checkout, nor a worktree made by hand elsewhere.
+   */
+  const archiveIfMerged = Effect.fnUntraced(function* (project: ProjectRecord, id: string) {
+    const record = state.workspace(id)
+    if (record === undefined || record.kind !== "worktree" || record.archivedAt !== null || record.branch === null)
+      return
+    if (!isInside(worktreesRoot(), record.directory)) return
+    const base = yield* baseFor(project)
+    if (base === null || !(yield* Git.mergedInto(project.directory, record.branch, base))) return
+    if ((yield* Git.dirtyFiles(record.directory)).length > 0) return
+    yield* archiveWorkspace(record)
+    yield* Effect.logInfo("code: archived a merged workspace").pipe(
+      Effect.annotateLogs({ workspaceId: record.id, branch: record.branch, base }),
+    )
+  })
+
   const refreshProject = Effect.fnUntraced(function* (project: ProjectRecord) {
     yield* localWorkspace(project)
     const listed = yield* Git.git(project.directory, ["worktree", "list", "--porcelain"]).pipe(
@@ -311,6 +352,7 @@ export const makeProjects = (options: {
         ? branches.get(path.resolve(record.directory))!
         : yield* Git.currentBranch(record.directory)
       if (branch !== record.branch) touchWorkspace(record, { branch })
+      if (state.config().autoArchiveMerged === true) yield* archiveIfMerged(project, record.id).pipe(Effect.ignore)
     }
     // worktrees made outside the daemon, inside the roots
     for (const [dir, branch] of branches) {
@@ -484,21 +526,7 @@ export const makeProjects = (options: {
           removesFolder: record.kind === "worktree",
         }
       }),
-    archive: (id) =>
-      Effect.gen(function* () {
-        const record = yield* findWorkspace(id)
-        if (record.archivedAt !== null) return toWorkspaceRow(record)
-        yield* archiveSessions(record.directory, true)
-        yield* terminals.closeIn(record.directory)
-        if (record.kind === "worktree") {
-          const project = state.project(record.projectId)
-          yield* runTeardown(record)
-          const branch = yield* Git.currentBranch(record.directory)
-          yield* Git.removeWorktree(project?.directory ?? record.directory, record.directory)
-          return touchWorkspace(record, { archivedAt: Date.now(), branch: branch ?? record.branch })
-        }
-        return touchWorkspace(record, { archivedAt: Date.now() })
-      }),
+    archive: (id) => findWorkspace(id).pipe(Effect.flatMap(archiveWorkspace)),
     unarchive: (id) =>
       Effect.gen(function* () {
         const record = yield* findWorkspace(id)
@@ -532,6 +560,8 @@ export const makeProjects = (options: {
         const next: Record<string, unknown> = { ...state.config() }
         for (const [key, value] of Object.entries(patch)) if (value !== undefined) next[key] = value
         if (next.worktreesRoot === "") delete next.worktreesRoot
+        if (typeof next.appendSystemPrompt === "string" && next.appendSystemPrompt.trim() === "")
+          delete next.appendSystemPrompt
         state.setConfig(next as MachineConfig)
         return next as MachineConfig
       }),

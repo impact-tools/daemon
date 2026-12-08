@@ -27,7 +27,7 @@ import type { Plugin } from "@opencode/plugin/effect"
 import { OpenCode } from "@opencode/sdk/effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Context, DateTime, Effect, Layer, Predicate, References, Schema, Stream } from "effect"
-import { mkdirSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { CALL_TAG_HEADER, type Egress } from "./egress.ts"
 import type { CatalogModel, ModelCatalog } from "./models.ts"
@@ -64,6 +64,30 @@ export interface EngineOptions {
 }
 
 const writeStderr = (line: string) => console.error(line)
+
+/** opencode's global config folder for the embedded engine (`Global.config`): inside the state directory. */
+const configDirectory = (dataDir: string) => path.join(dataDir, "config")
+
+/**
+ * The machine's added instructions: opencode's global `AGENTS.md`, in the engine's config folder. opencode reads it
+ * into every session's instructions and watches its path (the folder, so the file may come and go), so a change
+ * reaches a session at its next turn as an instructions update, the earlier text staying in the cached prefix. It
+ * sits in the state directory, which the agent's rules deny to every file action.
+ */
+export const instructionsFile = (dataDir: string) => path.join(configDirectory(dataDir), "AGENTS.md")
+
+/** Writes (or, for empty text, removes) {@link instructionsFile}; untouched when it already says the same. */
+export const writeInstructions = (dataDir: string, text: string | undefined) => {
+  const file = instructionsFile(dataDir)
+  const wanted = text === undefined || text.trim() === "" ? null : `${text.trim()}\n`
+  const current = existsSync(file) ? readFileSync(file, "utf8") : null
+  if (wanted === current) return
+  if (wanted === null) return rmSync(file, { force: true })
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
+  const temporary = `${file}.${process.pid}.tmp`
+  writeFileSync(temporary, wanted, { mode: 0o600 })
+  renameSync(temporary, file)
+}
 
 /** opencode brands locations; a resolved path is one. */
 export const absolutePath = (directory: string) => path.resolve(directory) as AbsolutePath
@@ -425,6 +449,11 @@ export interface CodeEngineShape {
   readonly waitIdle: (sessionId: string) => Effect.Effect<void, EngineFailed>
   /** The session's model context as JSON (`smoke` checks that no key reached it). */
   readonly transcript: (sessionId: string) => Effect.Effect<string, EngineFailed>
+  /**
+   * Text added to every session's instructions from its next turn on (`MachineConfig.appendSystemPrompt`); empty or
+   * absent removes it.
+   */
+  readonly setInstructions: (text: string | undefined) => Effect.Effect<void>
 }
 
 /** Where the daemon keeps a session's permission mode: the session's own metadata. */
@@ -817,6 +846,10 @@ export const makeCodeEngine = (
         Effect.map((context) => JSON.stringify(context)),
         Effect.mapError(engineFailed),
       ),
+    setInstructions: (text) =>
+      Effect.try(() => writeInstructions(options.dataDir, text)).pipe(
+        Effect.catch((error) => Effect.logWarning("engine: could not write the machine's instructions", error)),
+      ),
   }
 }
 
@@ -826,6 +859,8 @@ export class Engine extends Context.Service<Engine, CodeEngineShape>()("impactd/
       Engine,
       Effect.gen(function* () {
         mkdirSync(options.dataDir, { recursive: true })
+        // opencode watches its global AGENTS.md through this folder (`instructionsFile`): it must exist from the start
+        mkdirSync(configDirectory(options.dataDir), { recursive: true, mode: 0o700 })
         const engine = yield* OpenCode.create(
           {
             app: { name: "impactd", version: options.appVersion },
@@ -844,7 +879,7 @@ export class Engine extends Context.Service<Engine, CodeEngineShape>()("impactd/
               ),
               project: false,
               claude: false,
-              directory: path.join(options.dataDir, "config"),
+              directory: configDirectory(options.dataDir),
             },
             instructions: { claude: false },
             // Warnings and errors only, to the daemon's log (stderr by default); opencode's own log never sees the key
