@@ -4,7 +4,9 @@
  * machine and the connection), then the admission (`Admission.ts`), then whatever serves the connection.
  *
  * A data socket's close code is the relay's or the browser's: it ends that one connection and never says anything
- * about the machine (only the control socket's codes do, `Connector.ts`).
+ * about the machine (only the control socket's codes do, `Connector.ts`). The relay passes a browser's close with one
+ * of its own codes on as 1001, and a drop-clients (revoke) reaches the data socket as 1001 too; 1006 after a deploy
+ * ends the connection the same way. The browser reconnects with a fresh ticket, and the relay announces it again.
  */
 import { Cause, Effect, Exit, FiberMap, type Scope } from "effect"
 import { CONNECTION_ID_PARAM, type Jwks, type KeyPair } from "../channel/index.ts"

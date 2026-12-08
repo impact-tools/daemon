@@ -30,6 +30,19 @@ export const CONNECTION_ID_PARAM = "cid";
  * | 1009 | a frame over the relay's limit | bug: log, reconnect | bug: log, reconnect |
  * | 1013 | the peer reads too slowly (byte buffer full) | reconnect | reconnect |
  * | 1012 | the relay is restarting (deploy) | reconnect | reconnect |
+ *
+ * 4401, 4403, 4404, 4409 and 4429 come only from the relay itself, always after its
+ * `relay_closing` notice (`RelayControl.ts`). When one end of a connection closes with one of them,
+ * the relay passes the close on to the other end as 1001 (going away), so a peer can never make
+ * the other end believe it was revoked or replaced; likewise a drop-clients (4401 for the browser)
+ * reaches the daemon's data socket as 1001. A browser or data socket that sends a text frame
+ * reading as a relay message (a control message or the notice) is closed with 1008 and the frame
+ * never reaches the other end, which closes with 1008 too.
+ *
+ * A deploy resets the object of a machine that has a browser connected (after `max_delay`, see
+ * `packages/code-relay/README.md` "Deploys"): its sockets then end with 1006, with no code and no
+ * notice (measured on staging, 2026-12-07). Both sides treat 1006 like 1012: reconnect with a fresh
+ * ticket. A machine with no browser is never cut by a deploy.
  */
 export const RelayCloseCode = {
   unauthorized: 4401,

@@ -166,6 +166,10 @@ export const startMockRelay = (jwks: Jwks) => {
       const control = controls.get(mid)
       if (control !== undefined) closeWith(control, code, reason)
     },
+    /** Drops the machine's control socket without a close frame or notice, as a deploy that resets its object (1006). */
+    dropControl: (mid: string) => {
+      controls.get(mid)?.terminate()
+    },
     /** Stops answering pings (a relay that went silent). */
     setSilent: (on: boolean) => {
       silent = on

@@ -12,7 +12,12 @@
  *   - 4401: the token was refused or the machine revoked. The daemon asks the API for a fresh token; when the API
  *     refuses (revoked, unknown token) or the relay refuses the fresh token too, it stops for good: `revoked`.
  *   - 4409: another daemon with this machine's credentials took over. Not fought: `replaced`, stopped.
- *   - anything else (1012 deploy, 1013, 4429, 4403, a network error, silence): reconnect with backoff.
+ *   - 1012 (the relay restarts for a deploy) and 1006 (a deploy reset the machine's object: no code, no notice):
+ *     reconnect at once (the shortest backoff, as after a socket that was online), with the held host token, or a
+ *     fresh one when it is due.
+ *   - anything else (1013, 4429, 4403, 1001, a network error, silence): reconnect with backoff.
+ *   The relay's own codes (4401, 4403, 4404, 4409, 4429) only ever come from the relay, after its `relay_closing`
+ *   notice: a browser's close with one of them reaches a data socket as 1001 (`RelayCodes.ts`).
  *
  * Derived in spirit from Impact Desktop's `RelayConnector.ts` (Apache-2.0, see NOTICE) and the relay harness's
  * daemon simulator; written for effect 4.1.7.
@@ -23,6 +28,9 @@ import { RelayTransport, type RelayTransportShape } from "../channel/effect.ts"
 import type { HostToken } from "../machine/Api.ts"
 import type { AdmittedConnection } from "./Admission.ts"
 import { makeHostSockets } from "./HostSockets.ts"
+
+/** A deploy of the relay ended the socket: 1012 (announced restart) or 1006 (the object was reset, no close frame). */
+export const isDeployClose = (code: number | null) => code === RelayCloseCode.restarting || code === 1006
 
 /** What the API granted for the relay, checked and ready to use. */
 export interface HostGrant {
@@ -298,7 +306,7 @@ export const makeConnector = Effect.fnUntraced(function* (options: ConnectorOpti
           refusedInARow = 0
         }
       }
-      if (close.synced) attempt = 1
+      if (close.synced || isDeployClose(close.code)) attempt = 1
       const delay = backoffDelay(attempt, settings)
       yield* setState({
         state: "waiting",

@@ -170,7 +170,7 @@ describe("connector", () => {
     }
   }, 30_000)
 
-  test("reconnects after the relay restarts (1012) and after silence", async () => {
+  test("reconnects after the relay restarts (1012), after a reset object (1006) and after silence", async () => {
     const machine = await register("user_erin")
     const connector = startConnector(machine)
     try {
@@ -180,12 +180,19 @@ describe("connector", () => {
       const waiting = connector.states.find((state) => state.state === "waiting")
       expect(waiting?.state === "waiting" && waiting.lastClose.code).toBe(1012)
 
+      // A deploy that resets the machine's object: the socket just ends (1006), and the daemon is back at once.
+      relay.dropControl(machine.machineId)
+      await until("online after a reset", () => onlineCount(connector.states) === 3)
+      const dropped = connector.states.filter((state) => state.state === "waiting").at(-1)
+      expect(dropped?.state === "waiting" && dropped.lastClose.code).toBe(1006)
+      expect(dropped?.state === "waiting" && dropped.attempt).toBe(1)
+
       relay.setSilent(true)
       await until("dropped for silence", () =>
         connector.states.some((state) => state.state === "waiting" && state.lastClose.reason === "relay silent"),
       )
       relay.setSilent(false)
-      await until("online after silence", () => onlineCount(connector.states) >= 3)
+      await until("online after silence", () => onlineCount(connector.states) >= 4)
     } finally {
       relay.setSilent(false)
       await connector.stop()
