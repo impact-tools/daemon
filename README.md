@@ -37,6 +37,10 @@ browser (impact-relay.com/code) ──WSS──▶ relay (Cloudflare Worker + Du
   `~/.impactd/logs/impactd.log` (rotated at 10 MiB, three old files kept; `--log stderr` for development).
 - `impactd smoke`: one real agent turn (read + shell) against an Impact-shaped `/v1`, from source and from the compiled
   binary. The egress guard and key injection (`src/egress.ts`).
+- The deny-all check (`bun run egress`, CI job `egress`): the compiled binary logs in, starts, serves a session whose
+  agent runs a shell command with a PTY, refuses the terminal, idles 5.5 minutes and stops, in a network namespace that
+  records every connection attempt (DNS, TCP, UDP, ICMP, listening sockets). It passes only with none besides the mocked
+  `/v1`, API and relay, and only when its self-test shows the observer sees each kind of attempt.
 
 Not yet: terminals over the relay, auto-update (a new version comes with a new CLI), signing and notarization, macOS
 and Windows runs (built, not executed in CI), a keychain for the machine token.
@@ -61,6 +65,8 @@ bun test                  # unit tests + one agent turn against a local mock /v1
 bun run build             # out/impactd-<os>-<arch> for this machine
 bun run build:all         # the five release targets and out/SHA256SUMS
 bun run smoke:bin         # the agent turn from the compiled linux-x64 binary
+bun run egress            # the deny-all check (Linux, unprivileged user namespaces, python3; IMPACTD_BIN=out/… for
+                          # the binary, EGRESS_IDLE_SECONDS for a shorter idle phase while working on it)
 bun run contract:sync     # copy the contract and the channel from ../impact-relay (or $IMPACT_RELAY_DIR)
 
 # register, then run it (clean environment: every agent shell inherits it)
@@ -92,5 +98,6 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin ./out/impactd-linux-x64 run   # logs to ~
 | `.github/workflows/`           | `ci.yml` (push to main), `release.yml` (tag `v*`)                             |
 | `patches/`                     | patches opencode needs on its dependencies (from opencode's own repo)         |
 | `test/`                        | unit tests, the mock `/v1`, the end-to-end smoke test                         |
+| `test/egress-harness/`         | the deny-all check (`bun run egress`): `observe.py`, `scenario.ts`            |
 
 Proprietary. © Impact.

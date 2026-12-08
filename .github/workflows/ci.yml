@@ -1,8 +1,8 @@
 name: ci
 
 # Typecheck, unit tests and the agent turn against the mock /v1 (from source, then from the compiled binary), the
-# builds of all five release targets (and their SHA256SUMS), and one copy of effect in the tree; releases are
-# release.yml's. Runs on Impact's self-hosted ARC scale set impact-runners-daemon (GitHub-hosted runners are blocked by
+# builds of all five release targets (and their SHA256SUMS), one copy of effect in the tree, and the deny-all check
+# (job egress); releases are release.yml's. Runs on Impact's self-hosted ARC scale set impact-runners-daemon (GitHub-hosted runners are blocked by
 # the account's billing). The repository is public, so it runs only on a push to main and by hand: never on a pull
 # request, whose workflow a fork could rewrite to reach the self-hosted runners (fork workflows also need a
 # maintainer's approval: approval_policy all_external_contributors).
@@ -57,3 +57,34 @@ jobs:
         run: bun run smoke:bin
       - name: Build all targets
         run: bun run build:all
+
+  # The deny-all check (test/egress-harness, AGENTS.md "Builds and tests"): the compiled linux-x64 binary logs in,
+  # runs a session with a shell command and a PTY, idles 330 s and stops, in an unprivileged user + network namespace
+  # (`unshare -rn`; the runner has no root, ip, iptables, tcpdump or strace) where every connection attempt is recorded.
+  # Fails on any attempt besides the mocked /v1, API and relay, or when the observer's self-test went unseen. Every push
+  # to main runs it, an opencode bump included.
+  egress:
+    name: deny-all egress
+    runs-on: impact-runners-daemon
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+      - name: Install
+        run: bun install --frozen-lockfile --os='*' --cpu='*'
+      - name: Build linux-x64
+        run: bun scripts/build.ts bun-linux-x64
+      - name: Deny-all check
+        env:
+          IMPACTD_BIN: out/impactd-linux-x64
+        run: bun run egress "$RUNNER_TEMP/egress"

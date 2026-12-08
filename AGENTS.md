@@ -19,8 +19,9 @@ It runs with the user's privileges, next to their code and credentials: treat ev
   `src/protocol/fromOpencode.ts` may import opencode: the browser and TUI speak `CodeRpcs`, so the engine can be
   replaced (oh-my-pi, our own loop on `effect/ai`) without a contract change.
 - An opencode bump is a reviewed change, never a lockfile refresh: `scripts/build.ts` must still match every chunk
-  header (it fails otherwise), the six `patches/` must still apply, `bun test` must pass, and the deny-all network
-  harness of the phase-0 spike must again show zero egress besides inference. Its event log is experimental
+  header (it fails otherwise), the six `patches/` must still apply, `bun test` must pass, and the deny-all check
+  (`bun run egress`, CI job `egress`: `test/egress-harness/`) must again show no connection attempt besides the mocked
+  `/v1`, API and relay. Its event log is experimental
   (`/api/experimental/session/:id/log`): re-run the event-mapping checks too.
 - Internal SDK paths (`@opencode/sdk/dist/internal/*`, e.g. `createWithHost` for in-process PTY attach) are allowed
   only behind one function in `src/engine.ts`, with a comment naming why. The same holds for `@opencode/core/*` and
@@ -66,7 +67,7 @@ It runs with the user's privileges, next to their code and credentials: treat ev
 - The hardened engine config (`hardenedConfig` in `src/engine.ts`) is what keeps npm installs (pacote, which bypasses
   both fetches) closed: no plugins, no foreign providers, no project or `.claude` config, no web search, no model
   catalogue fetch (models.dev), no local model discovery (LM Studio, Ollama and vLLM probes removed as plugins).
-  Turning any of these on needs a review and a new deny-all run.
+  Turning any of these on needs a review and a new deny-all run (`bun run egress`).
 - The models the agent may use are Impact's own list (`src/models.ts`): the daemon reads `GET /v1/models` through the
   injected fetch with the call tag (keyed like inference, never `globalThis.fetch`), keeps the models with tools, and
   `catalogPlugin` (an SDK plugin, the only one) adds them to the Impact provider. It reads at start, every 6 h and on
@@ -106,6 +107,11 @@ N and N−1 talk to the same daemon.
 
 - `bun run typecheck`, `bun test` (unit + one real agent turn against `test/mock-v1.ts`, a mock that streams exactly
   like Impact's `/v1`), `bun run smoke:bin` (the same turn from the compiled binary).
+- `bun run egress` (CI job `egress`, on the compiled binary): `test/egress-harness/scenario.ts` (login, run, a session
+  with a shell command and a PTY, the terminal, 330 s idle, stop) under `observe.py`, in an `unshare -rn` namespace
+  where every address is local (AnyIP on `lo`): a packet log, a DNS sink and TCP sinks record every attempt, without
+  root or tools the runner lacks. Any attempt besides the mocks fails it, and so does a self-test the observer did not
+  see. A new network path of the daemon (a relay feature, a terminal) gets a step in the scenario.
 - `test/mock-api.ts` fakes the API (device flow, `MachineHostRpcs` on effect's real `RpcServer`, host tokens and
   admissions signed with a run key); `test/mock-relay.ts` fakes the relay. `test/relay-wrangler.test.ts` runs the
   real relay (`packages/code-relay` of the monorepo next to this repository) in local `wrangler dev`, and skips

@@ -11,6 +11,7 @@
  * Scripted turns for the `CodeRpcs` tests, by a marker in the last user message (one tool call, then a text answer
  * quoting the tool's result):
  *   [S-shell]          the shell tool writes and prints `out.txt`
+ *   [S-sh <command>]   the shell tool runs <command> (no `]` in it)
  *   [S-read <path>]    the read tool on <path>
  *   [S-question]       the question tool (a form with one choice)
  *   [S-long]           a long answer streamed slowly (~4 s), for stops, restarts and breaks mid-stream
@@ -175,6 +176,9 @@ export const startMockV1 = (options: {
               }),
             },
           }
+        } else if (marker[1] === "sh" && marker[2] !== undefined && tool("shell")) {
+          const sh = tool("shell")!
+          plan = { call: { name: sh.function.name, args: argsFor(sh, { command: marker[2], description: "run it" }) } }
         } else if (marker[1] === "read" && tool("read")) {
           const read = tool("read")!
           plan = {

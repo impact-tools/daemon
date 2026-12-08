@@ -3,7 +3,7 @@
  * to the daemon's key, send the hello with an admission, then call RPCs: a small `EchoRpcs` group that the daemon side
  * serves with {@link serveEcho} (the connector's own tests), or the daemon's `CodeRpcs` ({@link codeThroughRelay}).
  */
-import { Effect, Exit, Layer, Schema, type Scope } from "effect"
+import { type Duration, Effect, Exit, Layer, Schema, type Scope } from "effect"
 import { Rpc, RpcClient, type RpcClientError, RpcGroup, RpcServer } from "effect/rpc"
 import { CodeRpcs } from "../src/protocol/contract/CodeRpcs.ts"
 import {
@@ -53,17 +53,18 @@ const browserSocket = (options: BrowserOptions) =>
     return yield* Layer.build(layerClientProtocol(socket).pipe(Layer.provide(CodeRpcSerialization)))
   })
 
-/** Connects and runs `use` with a `CodeRpcs` client; the exit says whether the daemon served it. */
+/** Connects and runs `use` with a `CodeRpcs` client (for at most `timeout`); the exit says whether the daemon served it. */
 export const codeThroughRelay = <A, E>(
   options: BrowserOptions,
   use: (client: RpcClient.FromGroup<typeof CodeRpcs, RpcClientError.RpcClientError>) => Effect.Effect<A, E>,
+  timeout: Duration.Input = "15 seconds",
 ) =>
   Effect.runPromiseExit(
     Effect.gen(function* () {
       const protocol = yield* browserSocket(options)
       const client = yield* RpcClient.make(CodeRpcs).pipe(Effect.provideContext(protocol))
       return yield* use(client)
-    }).pipe(Effect.scoped, Effect.provide(SecureChannelFactory.layer), Effect.timeout("15 seconds")),
+    }).pipe(Effect.scoped, Effect.provide(SecureChannelFactory.layer), Effect.timeout(timeout)),
   )
 
 /** Connects and calls `Echo` once; the exit says whether the daemon served it. */

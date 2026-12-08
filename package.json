@@ -12,7 +12,8 @@
     "typecheck": "tsc -p tsconfig.json",
     "contract:sync": "bun scripts/sync-contract.ts",
     "test": "bun test",
-    "smoke:bin": "bun scripts/build.ts bun-linux-x64 && IMPACTD_BIN=out/impactd-linux-x64 bun test test/smoke.test.ts"
+    "smoke:bin": "bun scripts/build.ts bun-linux-x64 && IMPACTD_BIN=out/impactd-linux-x64 bun test test/smoke.test.ts",
+    "egress": "test/egress-harness/run.sh"
   },
   "overrides": {
     "effect": "4.1.7",
