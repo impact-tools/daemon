@@ -33,7 +33,10 @@ It runs with the user's privileges, next to their code and credentials: treat ev
 - What the agent may do is the session's own permission rules (`impactRules` in `src/engine.ts`; opencode evaluates
   them last and children inherit them): Ask by default, web fetch/search, skills and image/video generation never
   offered, and the daemon's state directory (`~/.impactd`) denied to every file action and to shell commands that name
-  it, in every mode. A new mode or rule keeps that directory's rules last.
+  it, in every mode. A new mode or rule keeps that directory's rules last. `bypass` allows everything else; `auto`
+  allows edits and hands every other ask to `src/server/AutoReview.ts`: a hard-coded list (outside the folder but for
+  reading, recursive deletes, force pushes, network scripts into an interpreter, credentials, `sudo`…) always leaves it
+  to the person, before any model is asked; only a strict JSON `allow` within 15 s answers it, once.
 - Workspace RPCs (`src/server/{Projects,Git,Files,Terminals,State}.ts`): `git`/`gh` run as child processes without a
   shell, with prompts off and a time limit, only in folders `Workspace.resolve` allows; a client's ref name never
   starts with `-` (`refArg`). New paths go through `Workspace.resolveNew` (nearest existing folder resolved, never the
@@ -80,7 +83,9 @@ It runs with the user's privileges, next to their code and credentials: treat ev
   an unknown model; it is no model call, so it is the one `/v1` request made without the user.
 - `GitCommitMessage` (`src/server/CommitMessage.ts`) asks `/v1/chat/completions` once per model it tries, through the
   same injected fetch with the call tag, only when a client asks for a message. The diff and the message never reach a
-  log line.
+  log line. The `auto` mode's reviews (`src/server/AutoReview.ts`) take the same path (`makeChat`), one per permission
+  ask of a session in `auto` that the hard-coded list lets through; the ask, its context and the verdict never reach a
+  log line either.
 - Keyed inference requests carry `user-agent: impactd/<version> opencode/<version> (<os>-<arch>)` (`userAgent` in
   `src/egress.ts`): Impact attributes them to Impact Code by it.
 - The daemon never listens on a TCP port. Clients reach it only through the relay (outbound WSS, `src/relay/`); the

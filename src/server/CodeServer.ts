@@ -5,7 +5,9 @@
  * {@link SessionHub}.
  *
  * - Sessions: list, create (inside the allowed roots), rename, archive, mode, prompt (idempotent by
- *   `clientMessageId`), stop, cancel a queued message, and the event stream (`Sessions.ts`).
+ *   `clientMessageId`), stop, cancel a queued message, and the event stream (`Sessions.ts`). With a way to Impact's
+ *   models, the modes `auto` (a model reviews the agent's asks, `AutoReview.ts`) and `bypass` (`session.modes.v2`),
+ *   and new sessions start in `auto` unless the machine says otherwise.
  * - Asks: permission replies (`once`/`reject`, checked against `shownHash`) and forms (`Asks.ts`); a session deleted or
  *   archived (alone or with its workspace) has its asks closed (`closeAsks`), in the hub and the replica.
  * - Workspace: `FsList`/`FsRead`/`FsFind` and `VcsStatus`/`VcsDiff`, inside the machine's roots only
@@ -40,7 +42,8 @@ import {
 } from "../protocol/contract/CodeRpcs.ts"
 import type { AdmittedConnection } from "../relay/Admission.ts"
 import { closeAsks, dismissForm, pendingAsks, replyForm, replyPermission } from "./Asks.ts"
-import type { CommitMessageWriter } from "./CommitMessage.ts"
+import { startAutoReview } from "./AutoReview.ts"
+import type { CommitMessageOptions, CommitMessageWriter } from "./CommitMessage.ts"
 import { makeSessionHub, type SessionHub } from "./Sessions.ts"
 import { makeAttachments, makeFiles } from "./Files.ts"
 import * as Git from "./Git.ts"
@@ -68,6 +71,11 @@ export interface CodeServerOptions {
   readonly onAsksDropped?: ((sessionId: string) => Effect.Effect<void>) | undefined
   /** Writes commit messages with a model through Impact (`git.message.v1`, announced only with it). */
   readonly commitMessages?: CommitMessageWriter | undefined
+  /**
+   * The way to Impact's models the `auto` mode's reviews take (`AutoReview.ts`): with it the daemon announces
+   * `session.modes.v2` and new sessions start in `auto`.
+   */
+  readonly autoReview?: CommitMessageOptions | undefined
 }
 
 /** Sessions per `SessionsList` page when the client names no limit, and at most. */
@@ -125,9 +133,14 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
   const workspace = makeWorkspace({ roots: options.roots, hidden: [options.dataDir] })
   const state = options.state ?? openCodeState(options.dataDir)
   const terminalEnabled = () => state.config().terminalEnabled !== false
+  const reviewer =
+    options.autoReview === undefined
+      ? undefined
+      : yield* startAutoReview({ ...options.autoReview, engine, hub, defaultModel: () => state.config().defaultModel })
   const announced = () => [
     ...capabilities(terminalEnabled()),
     ...(options.commitMessages === undefined ? [] : [Capability.gitMessage]),
+    ...(reviewer === undefined ? [] : [Capability.modesV2]),
     ...(options.capabilities?.() ?? []),
   ]
   const terminals = makeTerminals(state, terminalEnabled)
@@ -153,7 +166,8 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
   // workspaces' branches (and worktrees made outside the daemon), for the replicated rows; merged ones archived when
   // the machine says so (`autoArchiveMerged`)
   yield* projects.refresh.pipe(Effect.repeat(Schedule.spaced(REFRESH_EVERY)), Effect.forkScoped)
-  const defaultMode = () => state.config().defaultMode ?? options.permissionMode ?? "ask"
+  const defaultMode = (): PermissionMode =>
+    state.config().defaultMode ?? options.permissionMode ?? (reviewer === undefined ? "ask" : "auto")
   /** A workspace folder a git RPC names, resolved inside the roots. */
   const repo = (directory: string) => workspace.resolve(directory)
 
@@ -242,7 +256,14 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
         Effect.tap(changed(sessionId)),
         Effect.tap(() => (archived ? closeSessionAsks(sessionId) : Effect.void)),
       ),
-    SessionSetMode: ({ sessionId, mode }) => engine.setMode(sessionId, mode).pipe(Effect.tap(changed(sessionId))),
+    SessionSetMode: ({ sessionId, mode }) =>
+      engine.setMode(sessionId, mode).pipe(
+        Effect.tap(changed(sessionId)),
+        // asks already open when the session turns to `auto` or `bypass` are reviewed as new ones would be
+        Effect.tap(() =>
+          mode === "auto" || mode === "bypass" ? (reviewer?.sweep(sessionId) ?? Effect.void) : Effect.void,
+        ),
+      ),
     SessionPrompt: ({ sessionId, clientMessageId, text, files, delivery, model, agent, variant }) =>
       Effect.gen(function* () {
         const session = yield* engine.getSession(sessionId)

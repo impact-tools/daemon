@@ -47,6 +47,11 @@ export const Capability = {
   projectsClone: "projects.clone.v1",
   /** `GitCommitMessage`: a commit message written by a model from the working tree's changes. */
   gitMessage: "git.message.v1",
+  /**
+   * The permission modes `auto` (a model reviews the agent's asks) and `bypass` (it asks nothing) in `SessionSetMode`
+   * and `MachineConfig.defaultMode`; a new session starts in `auto` unless the machine says otherwise.
+   */
+  modesV2: "session.modes.v2",
 } as const;
 export type Capability = (typeof Capability)[keyof typeof Capability];
 

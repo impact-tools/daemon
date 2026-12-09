@@ -268,6 +268,14 @@ export const runDaemon = Effect.fn("runDaemon")(function* (options: RunOptions) 
       }),
     )
     const engine = Context.get(engineContext, Engine)
+    // Impact's models for the daemon's own questions: commit messages and the `auto` mode's reviews.
+    const models = {
+      baseUrl: inference.baseUrl,
+      fetch: egress.injected,
+      callTag,
+      models: catalog.current,
+      fallbackModel: () => options.model,
+    }
     // The Zero host needs the server's session hub, and the server announces and notifies the Zero host.
     let zero: ZeroHost | undefined
     const server = yield* makeCodeServer({
@@ -278,13 +286,8 @@ export const runDaemon = Effect.fn("runDaemon")(function* (options: RunOptions) 
       capabilities: () => zero?.capabilities ?? [],
       onSessionChanged: (sessionId) => zero?.touch(sessionId) ?? Effect.void,
       onAsksDropped: (sessionId) => zero?.dropAsks(sessionId) ?? Effect.void,
-      commitMessages: makeCommitMessageWriter({
-        baseUrl: inference.baseUrl,
-        fetch: egress.injected,
-        callTag,
-        models: catalog.current,
-        fallbackModel: () => options.model,
-      }),
+      commitMessages: makeCommitMessageWriter(models),
+      autoReview: models,
     })
     const zeroHost = yield* startZeroHost({
       enabled: options.zero ?? true,

@@ -123,15 +123,26 @@ const changesOf = Effect.fnUntraced(function* (cwd: string, files: ReadonlyArray
   return { list, patch: cut }
 })
 
-/** Builds the writer; nothing is asked until {@link CommitMessageWriter.write}. */
-export const makeCommitMessageWriter = (options: CommitMessageOptions): CommitMessageWriter => {
-  const url = `${options.baseUrl.replace(/\/+$/, "")}/chat/completions`
+/** One question to a model: its instructions, the prompt, how long it may take and how many tokens it may spend. */
+export interface ChatRequest {
+  readonly system: string
+  readonly prompt: string
+  readonly timeout: Duration.Duration
+  readonly maxTokens: number
+}
 
-  const ask = (model: string, prompt: string) =>
+/**
+ * Asks `model` once through Impact's `/v1/chat/completions` (the injected fetch, with the call tag) and answers its text,
+ * cleaned ({@link cleanMessage}); an empty answer or no answer in time fails. Reasoning models are asked for
+ * their lightest effort. Neither the prompt nor the answer is ever logged.
+ */
+export const makeChat =
+  (options: CommitMessageOptions) =>
+  (model: string, request: ChatRequest): Effect.Effect<string, EngineFailed> =>
     Effect.tryPromise({
       try: async (signal) => {
         const effort = lightEffort(options.models().find((each) => each.id === model))
-        const response = await options.fetch(url, {
+        const response = await options.fetch(`${options.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
           method: "POST",
           headers: {
             [CALL_TAG_HEADER]: options.callTag,
@@ -141,11 +152,11 @@ export const makeCommitMessageWriter = (options: CommitMessageOptions): CommitMe
           body: JSON.stringify({
             model,
             stream: false,
-            max_tokens: MAX_TOKENS,
+            max_tokens: request.maxTokens,
             ...(effort === undefined ? {} : { reasoning_effort: effort }),
             messages: [
-              { role: "system", content: SYSTEM },
-              { role: "user", content: prompt },
+              { role: "system", content: request.system },
+              { role: "user", content: request.prompt },
             ],
           }),
           signal,
@@ -160,8 +171,8 @@ export const makeCommitMessageWriter = (options: CommitMessageOptions): CommitMe
         new EngineFailed({ message: cause instanceof Error ? cause.message.slice(0, 200) : "unreadable" }),
     }).pipe(
       Effect.timeoutOrElse({
-        duration: ANSWER_TIMEOUT,
-        orElse: () => Effect.fail(new EngineFailed({ message: "no answer in 60 s" })),
+        duration: request.timeout,
+        orElse: () => Effect.fail(new EngineFailed({ message: `no answer in ${Duration.format(request.timeout)}` })),
       }),
       Effect.flatMap((body) =>
         decodeAnswer(body).pipe(Effect.mapError(() => new EngineFailed({ message: "not a chat completion" }))),
@@ -171,6 +182,12 @@ export const makeCommitMessageWriter = (options: CommitMessageOptions): CommitMe
         return message === "" ? Effect.fail(new EngineFailed({ message: "an empty answer" })) : Effect.succeed(message)
       }),
     )
+
+/** Builds the writer; nothing is asked until {@link CommitMessageWriter.write}. */
+export const makeCommitMessageWriter = (options: CommitMessageOptions): CommitMessageWriter => {
+  const chat = makeChat(options)
+  const ask = (model: string, prompt: string) =>
+    chat(model, { system: SYSTEM, prompt, timeout: ANSWER_TIMEOUT, maxTokens: MAX_TOKENS })
 
   const write = Effect.fnUntraced(function* (
     cwd: string,

@@ -28,7 +28,7 @@ browser (impact-relay.com/code) ──WSS──▶ relay (Cloudflare Worker + Du
 
 ## Status
 
-0.5.0. What works and is tested:
+0.6.0. What works and is tested:
 
 - `impactd login` (device flow as client `impact-daemon`, or a join token typed at a prompt) and the credentials file
   `~/.impactd/machine.json` (0600; a corrupted one stops the daemon with exit code 78).
@@ -50,6 +50,12 @@ browser (impact-relay.com/code) ──WSS──▶ relay (Cloudflare Worker + Du
   it as a project; `GitCommitMessage` (`git.message.v1`) writes a commit message from the working tree's diff with a
   cheap model of the machine's catalogue, through the same keyed `/v1` as inference (the diff and the message are
   never logged).
+- Auto and Bypass (0.6.0, `session.modes.v2`): `auto`, the default mode of a new session unless the machine names
+  another, edits by itself and has a cheap model of the catalogue review each other permission ask (through the same
+  keyed `/v1`, 15 s at most; never logged): `allow` answers it once, anything else leaves it to the person, and a
+  hard-coded list (anything outside the session's folder but reading, recursive deletes, force pushes, network scripts
+  piped into an interpreter, credentials, `sudo`) never reaches the model. `bypass` asks nothing. A project the web
+  knows only from a session's folder is added to the registry by the first project or workspace RPC that names it.
 - Every model of Impact's catalogue with tools (`GET /v1/models` with the machine key, read at start, every 6 h and
   when a client names a model the list lacks): the web's model picker works for all of them.
 - Keep-awake (`--keep-awake busy|always|off`, default `busy`: only while a turn runs) and the log file

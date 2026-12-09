@@ -10,7 +10,8 @@
  * - Permissions (`impactRules`): Ask by default (reads, searches, questions and the todo list run by themselves;
  *   shell, edits, subagents and anything outside the session's directory ask), web fetch and search, skills and image
  *   or video generation unavailable to the model, and the daemon's own state directory (`~/.impactd`, its machine
- *   token and key pair) denied to every file action and to any shell command naming it. The rules are the session's
+ *   token and key pair) denied to every file action and to any shell command naming it. `auto-edit` and `auto` allow
+ *   edits (`auto`'s other asks go to `server/AutoReview.ts`), `bypass` allows everything else too. The rules are the session's
  *   own (`permissions` of the session, which opencode evaluates last and children inherit), so no agent's built-in
  *   rules can widen them; the config carries the same rules for any session made without them.
  * - Restart: opencode resumes a turn a previous process left running ("continue from where you left off"), which
@@ -36,6 +37,7 @@ import {
   AskGone,
   type CodeAgent,
   EngineFailed,
+  PERMISSION_MODES,
   type PermissionMode,
   SessionNotFound,
   type VcsFile,
@@ -152,8 +154,9 @@ export const protectRules = (protectedDir: string, directory?: string): Array<Ru
 
 /**
  * The permission rules of a session in `mode`, working in `directory` (when known), with `protectedDir` out of reach.
- * Last match wins, so the order is: ask for everything, then what runs by itself, then what is unavailable, then the
- * mode's widening, and the protected directory last of all, so no mode can reopen it.
+ * Last match wins, so the order is: ask for everything, then what runs by itself (everything in `bypass`), then what is
+ * unavailable, then the mode's widening (edits in `auto-edit` and `auto`), and the protected directory last of all, so
+ * no mode can reopen it.
  */
 export const impactRules = (
   mode: PermissionMode,
@@ -170,8 +173,9 @@ export const impactRules = (
   { action: "grep", resource: "*", effect: "allow" },
   { action: "question", resource: "*", effect: "allow" },
   { action: "todowrite", resource: "*", effect: "allow" },
+  ...(mode === "bypass" ? [{ action: "*", resource: "*", effect: "allow" as const }] : []),
   ...UNAVAILABLE_TOOLS.map((action) => ({ action, resource: "*", effect: "deny" as const })),
-  ...(mode === "auto-edit" ? [{ action: "edit", resource: "*", effect: "allow" as const }] : []),
+  ...(mode === "auto-edit" || mode === "auto" ? [{ action: "edit", resource: "*", effect: "allow" as const }] : []),
   ...extra,
   ...protectRules(protectedDir, directory),
 ]
@@ -450,14 +454,81 @@ export interface CodeEngineShape {
   /** The session's model context as JSON (`smoke` checks that no key reached it). */
   readonly transcript: (sessionId: string) => Effect.Effect<string, EngineFailed>
   /**
+   * What `server/AutoReview.ts` shows its model about a permission ask: the tool call that asked (`callId`) and the
+   * session's latest request and answer, each cut short. Parts the engine can't tell are absent. Never logged.
+   */
+  readonly askContext: (sessionId: string, callId: string | undefined) => Effect.Effect<AskContext>
+  /**
    * Text added to every session's instructions from its next turn on (`MachineConfig.appendSystemPrompt`); empty or
    * absent removes it.
    */
   readonly setInstructions: (text: string | undefined) => Effect.Effect<void>
 }
 
+/** What the engine tells about a permission ask beside the ask itself (`askContext`). */
+export interface AskContext {
+  readonly tool?: { readonly name: string; readonly input: string } | undefined
+  /** the person's latest message */
+  readonly request?: string | undefined
+  /** the agent's latest text before the ask */
+  readonly answer?: string | undefined
+}
+
+/** How many characters of each part of an {@link AskContext} are kept. */
+const ASK_CONTEXT_CHARS = { tool: 4000, request: 2000, answer: 1500 } as const
+
+const cut = (text: string, chars: number) => (text.length <= chars ? text : `${text.slice(0, chars)}… (cut)`)
+
+/** An {@link AskContext} from the engine's model context of a session (`sessions.context`). */
+export const askContextOf = (context: unknown, callId: string | undefined): AskContext => {
+  const messages: ReadonlyArray<any> = Array.isArray(context)
+    ? context
+    : Predicate.hasProperty(context, "data") && Array.isArray(context.data)
+      ? context.data
+      : []
+  let tool: AskContext["tool"]
+  let request: string | undefined
+  let answer: string | undefined
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]
+    if (message?.type === "user" && request === undefined && typeof message.text === "string") {
+      request = cut(message.text, ASK_CONTEXT_CHARS.request)
+    }
+    if (message?.type !== "assistant" || !Array.isArray(message.content)) continue
+    for (const part of message.content) {
+      if (tool === undefined && callId !== undefined && part?.type === "tool" && part.id === callId) {
+        const input = part.state?.input
+        tool = {
+          name: String(part.name),
+          input: cut(typeof input === "string" ? input : JSON.stringify(input ?? {}), ASK_CONTEXT_CHARS.tool),
+        }
+      }
+    }
+    if (answer === undefined && request === undefined) {
+      const text = message.content
+        .filter((part: any) => part?.type === "text" && typeof part.text === "string")
+        .map((part: any) => part.text)
+        .join("\n")
+        .trim()
+      if (text !== "") answer = cut(text, ASK_CONTEXT_CHARS.answer)
+    }
+    if (request !== undefined && (callId === undefined || tool !== undefined)) break
+  }
+  return {
+    ...(tool === undefined ? {} : { tool }),
+    ...(request === undefined ? {} : { request }),
+    ...(answer === undefined ? {} : { answer }),
+  }
+}
+
 /** Where the daemon keeps a session's permission mode: the session's own metadata. */
 export const MODE_METADATA_KEY = "impactd.permissionMode"
+
+/** The mode a session's metadata names; `ask` when it names none this daemon knows. */
+export const modeOf = (metadata: unknown): PermissionMode => {
+  const mode = Predicate.isObject(metadata) ? metadata[MODE_METADATA_KEY] : undefined
+  return PERMISSION_MODES.find((known) => known === mode) ?? "ask"
+}
 
 const millis = (value: unknown): number =>
   DateTime.isDateTime(value)
@@ -474,7 +545,6 @@ const engineFailed = (cause: unknown) =>
   })
 
 const toSession = (info: any): EngineSession => {
-  const mode = info?.metadata?.[MODE_METADATA_KEY]
   return {
     id: String(info.id),
     title: String(info.title ?? ""),
@@ -492,7 +562,7 @@ const toSession = (info: any): EngineSession => {
       cacheRead: info.tokens?.cache?.read ?? 0,
       cacheWrite: info.tokens?.cache?.write ?? 0,
     },
-    permissionMode: mode === "auto-edit" ? "auto-edit" : "ask",
+    permissionMode: modeOf(info?.metadata),
   }
 }
 
@@ -656,7 +726,7 @@ export const makeCodeEngine = (
           ).pipe(Effect.mapError(engineFailed))
         }
         // The copy keeps the source's mode, with the rules of the folder it works in.
-        const mode = info.metadata?.[MODE_METADATA_KEY] === "auto-edit" ? "auto-edit" : "ask"
+        const mode = modeOf(info.metadata)
         yield* update(String(forked.id), {
           metadata: { ...forked.metadata, [MODE_METADATA_KEY]: mode },
           permissions: impactRules(mode, options.dataDir, directory),
@@ -845,6 +915,11 @@ export const makeCodeEngine = (
       (client.sessions.context({ sessionID: id }) as Effect.Effect<unknown, unknown>).pipe(
         Effect.map((context) => JSON.stringify(context)),
         Effect.mapError(engineFailed),
+      ),
+    askContext: (id, callId) =>
+      (client.sessions.context({ sessionID: id }) as Effect.Effect<unknown, unknown>).pipe(
+        Effect.map((context) => askContextOf(context, callId)),
+        Effect.orElseSucceed((): AskContext => ({})),
       ),
     setInstructions: (text) =>
       Effect.try(() => writeInstructions(options.dataDir, text)).pipe(

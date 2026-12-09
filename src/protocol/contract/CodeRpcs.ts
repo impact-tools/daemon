@@ -112,11 +112,13 @@ export const CodeAgent = Schema.Literals(CODE_AGENTS);
 export type CodeAgent = typeof CodeAgent.Type;
 
 /**
- * What the agent may do without asking. `ask` (the default): it asks before editing or running anything
- * beyond reading the project; `auto-edit`: it edits the project by itself and still asks before a shell
- * command. Full access is not in the protocol yet: it ships reader-first, as a new value.
+ * What the agent may do without asking. `ask`: it asks before editing or running anything beyond reading
+ * the project; `auto-edit`: it edits the project by itself and still asks before a shell command. With
+ * `session.modes.v2` (`Capabilities.ts`) also `auto`: it edits the project by itself and a model reviews
+ * each other ask, allowing what is safe and leaving the rest to the person (never anything destructive);
+ * `bypass`: it asks nothing. A client sends `auto` or `bypass` only to a daemon announcing that capability.
  */
-export const PERMISSION_MODES = ["ask", "auto-edit"] as const;
+export const PERMISSION_MODES = ["ask", "auto-edit", "auto", "bypass"] as const;
 export const PermissionMode = Schema.Literals(PERMISSION_MODES);
 export type PermissionMode = typeof PermissionMode.Type;
 
@@ -226,7 +228,7 @@ export type TerminalProfile = typeof TerminalProfile.Type;
 
 /** The machine's Code settings (`MachineConfigGet/Set`). Every field is optional; absent means the default. */
 export const MachineConfig = Schema.Struct({
-  /** the mode a new session starts in (default `ask`) */
+  /** the mode a new session starts in (default `auto` on a daemon announcing `session.modes.v2`, else `ask`) */
   defaultMode: Schema.optional(PermissionMode),
   defaultAgent: Schema.optional(CodeAgent),
   /** an Impact model id */

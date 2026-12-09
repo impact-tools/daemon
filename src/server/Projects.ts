@@ -32,6 +32,8 @@ import { projectId, type Workspace } from "./Workspace.ts"
 
 /** Sessions per page when a workspace's archive lists its sessions. */
 const SESSION_PAGE = 200
+/** Pages of sessions (live, then archived) searched for a derived project's folder. */
+const DERIVED_PAGES = 5
 
 /** The project's config file, at its folder's root. */
 export const CONFIG_FILE = "impact.json"
@@ -229,15 +231,66 @@ export const makeProjects = (options: {
   readonly onSessionArchived?: ((sessionId: string) => Effect.Effect<void>) | undefined
 }): Projects => {
   const { state, workspace, engine, terminals } = options
+
+  /**
+   * The folder of a project the replica shows only because a session ran there (`ZeroWriter`'s `ensurePlace`, `added:
+   * false`, and `Info`'s list): a session's folder whose project id (`projectId`, the id `ProjectAdd` gives it) is `id`.
+   * The same id names that folder's derived workspace.
+   */
+  const derivedFolder = Effect.fnUntraced(function* (id: string) {
+    for (const archived of [undefined, true]) {
+      let cursor: string | undefined
+      for (let page = 0; page < DERIVED_PAGES; page++) {
+        const listed = yield* engine
+          .listSessions({ archived, cursor, limit: SESSION_PAGE })
+          .pipe(Effect.orElseSucceed(() => ({ items: [], next: null })))
+        const found = listed.items.find(
+          (session) => projectId(session.directory) === id && workspace.allows(session.directory),
+        )
+        if (found !== undefined) return found.directory
+        if (listed.next === null) break
+        cursor = listed.next
+      }
+    }
+    return undefined
+  })
+
+  /** A derived project's folder (`derivedFolder`), added to the registry as `ProjectAdd` adds one. */
+  const adoptDerived = (id: string) =>
+    derivedFolder(id).pipe(
+      Effect.flatMap((directory) =>
+        directory === undefined
+          ? Effect.succeed(undefined)
+          : addProject(directory).pipe(
+              Effect.map((added) => state.project(added.id)),
+              Effect.orElseSucceed(() => undefined),
+            ),
+      ),
+    )
+
+  /** A project of the registry, or one only derived from a session's folder, which is added first. */
   const findProject = (id: string) =>
     Effect.suspend(() => {
       const record = state.project(id)
-      return record === undefined ? Effect.fail(new ProjectNotFound({ projectId: id })) : Effect.succeed(record)
+      if (record !== undefined) return Effect.succeed(record)
+      return adoptDerived(id).pipe(
+        Effect.flatMap((adopted) =>
+          adopted === undefined ? Effect.fail(new ProjectNotFound({ projectId: id })) : Effect.succeed(adopted),
+        ),
+      )
     })
+  /** A workspace of the registry, or a derived project's own (its id is the project's): the project's local one. */
   const findWorkspace = (id: string) =>
     Effect.suspend(() => {
       const record = state.workspace(id)
-      return record === undefined ? Effect.fail(new WorkspaceNotFound({ workspaceId: id })) : Effect.succeed(record)
+      if (record !== undefined) return Effect.succeed(record)
+      return adoptDerived(id).pipe(
+        Effect.flatMap((adopted) => (adopted === undefined ? Effect.succeed(undefined) : localWorkspace(adopted))),
+        Effect.orElseSucceed(() => undefined),
+        Effect.flatMap((local) =>
+          local === undefined ? Effect.fail(new WorkspaceNotFound({ workspaceId: id })) : Effect.succeed(local),
+        ),
+      )
     })
   const touchProject = (record: ProjectRecord, patch: Partial<ProjectRecord>) => {
     const next = { ...record, ...patch, updatedAt: Date.now() }
@@ -461,7 +514,13 @@ export const makeProjects = (options: {
         cloning.set(target, fiber)
         return yield* Fiber.join(fiber)
       }),
-    remove: (id) => findProject(id).pipe(Effect.map(() => state.removeProject(id))),
+    // never adopts a derived project only to drop it again: one the registry lacks is not found
+    remove: (id) =>
+      Effect.suspend(() =>
+        state.project(id) === undefined
+          ? Effect.fail(new ProjectNotFound({ projectId: id }))
+          : Effect.sync(() => state.removeProject(id)),
+      ),
     rename: (id, name) =>
       findProject(id).pipe(
         Effect.map((record) => touchProject(record, { customName: name?.trim().slice(0, 200) || null })),
