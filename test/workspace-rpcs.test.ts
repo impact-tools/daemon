@@ -15,6 +15,7 @@ import path from "node:path"
 import { generateKeyPair } from "../src/channel/index.ts"
 import type { SessionId } from "../src/protocol/contract/CodeEvent.ts"
 import { capabilities } from "../src/server/CodeServer.ts"
+import { openCodeState } from "../src/server/State.ts"
 import { type CodeStore, openCodeStore } from "../src/storage/CodeStore.ts"
 import { startZeroWriter, type ZeroWriter } from "../src/zero/ZeroWriter.ts"
 import { type Connected, connect } from "./code-client.ts"
@@ -439,10 +440,45 @@ describe("workspace RPCs", () => {
     await run(ref.client.MachineConfigSet({ config: { autoArchiveMerged: false } }))
   }, 60_000)
 
-  test("removing the project keeps the files", async () => {
+  test("removing a project keeps its files and sessions, and hides it until its folder is added again", async () => {
+    const inRemoved = (directory: unknown) =>
+      [project, worktree].some((folder) => directory === folder || String(directory).startsWith(`${folder}/`))
+    const removedRows = () => [...store.all("project")].filter((row) => inRemoved(row["directory"]))
+    const sessions = store.where("session", "directory", project).length
+    expect(sessions).toBeGreaterThan(0)
     await run(ref.client.ProjectRemove({ projectId }))
     expect(booted.server.state.projects()).toEqual([])
     expect(existsSync(project)).toBe(true)
+    // its sessions (in its folder or a worktree's) bring back no project row, and stay readable in their workspace
+    expect(removedRows()).toEqual([])
+    expect(store.where("session", "directory", project).length).toBe(sessions)
+    expect(store.get("workspace", projectId)).toBeDefined()
+    expect((await run(ref.client.Info())).projects.filter((row) => inRemoved(row.directory))).toEqual([])
+    // nor does an RPC naming it adopt it again, nor a restart forget it
     expect(failure(await runExit(ref.client.ProjectRemove({ projectId })))._tag).toBe("ProjectNotFound")
+    expect(failure(await runExit(ref.client.ProjectRename({ projectId, name: "back" })))._tag).toBe("ProjectNotFound")
+    expect(failure(await runExit(ref.client.WorkspaceUpdate({ workspaceId: projectId, pinned: true })))._tag).toBe(
+      "WorkspaceNotFound",
+    )
+    expect(booted.server.state.projects()).toEqual([])
+    expect(openCodeState(dataDir).removed()).toEqual(expect.arrayContaining([project, worktree]))
+    // adding the folder again brings it back
+    expect((await run(ref.client.ProjectAdd({ directory: project }))).id).toBe(projectId)
+    expect(store.get("project", projectId)?.["added"]).toBe(true)
+    expect(booted.server.state.removed()).not.toContain(project)
+    expect(booted.server.state.removed()).toContain(worktree)
+    await run(ref.client.ProjectRemove({ projectId }))
+    expect(removedRows()).toEqual([])
+    // a project known only from a session's folder is removed the same way, without being added first
+    const scratch = path.join(home, "scratch")
+    mkdirSync(scratch, { recursive: true })
+    const made = await run(ref.client.SessionsCreate({ directory: scratch, title: "scratch" }))
+    await run(writer!.touch(made.id))
+    const derived = (await run(ref.client.Info())).projects.find((row) => row.directory === scratch)!
+    expect(store.get("project", derived.id)?.["added"]).toBe(false)
+    await run(ref.client.ProjectRemove({ projectId: derived.id }))
+    expect(store.get("project", derived.id)).toBeUndefined()
+    expect(booted.server.state.projects()).toEqual([])
+    expect(failure(await runExit(ref.client.ProjectRemove({ projectId: derived.id })))._tag).toBe("ProjectNotFound")
   })
 })

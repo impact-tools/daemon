@@ -215,7 +215,12 @@ export const makeCodeServer = Effect.fnUntraced(function* (options: CodeServerOp
           projects: [
             ...state.projects().map(toProjectRow),
             ...directories
-              .filter((directory) => workspace.allows(directory) && state.project(projectId(directory)) === undefined)
+              .filter(
+                (directory) =>
+                  workspace.allows(directory) &&
+                  state.project(projectId(directory)) === undefined &&
+                  !state.isRemoved(directory),
+              )
               .map(toProject),
           ],
           permissionMode: defaultMode(),

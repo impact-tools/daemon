@@ -6,7 +6,8 @@
  * folder (the branch stays); unarchiving makes the folder again on that branch. With `MachineConfig.autoArchiveMerged`
  * the periodic re-read (`refresh`) archives a clean worktree whose branch was merged into its base. A project may also
  * come from a clone (`ProjectClone`, `projects.clone.v1`): the machine's own git clones into a new folder, which is then
- * added as `ProjectAdd` adds one. The rows live in `State.ts`.
+ * added as `ProjectAdd` adds one. Removing a project (`ProjectRemove`, the files stay) hides it until its folder is
+ * added again: its sessions, still listed, don't bring it back. The rows live in `State.ts`.
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
@@ -235,7 +236,8 @@ export const makeProjects = (options: {
   /**
    * The folder of a project the replica shows only because a session ran there (`ZeroWriter`'s `ensurePlace`, `added:
    * false`, and `Info`'s list): a session's folder whose project id (`projectId`, the id `ProjectAdd` gives it) is `id`.
-   * The same id names that folder's derived workspace.
+   * The same id names that folder's derived workspace. A folder of a removed project is none: only `ProjectAdd` brings
+   * it back.
    */
   const derivedFolder = Effect.fnUntraced(function* (id: string) {
     for (const archived of [undefined, true]) {
@@ -245,7 +247,10 @@ export const makeProjects = (options: {
           .listSessions({ archived, cursor, limit: SESSION_PAGE })
           .pipe(Effect.orElseSucceed(() => ({ items: [], next: null })))
         const found = listed.items.find(
-          (session) => projectId(session.directory) === id && workspace.allows(session.directory),
+          (session) =>
+            projectId(session.directory) === id &&
+            workspace.allows(session.directory) &&
+            !state.isRemoved(session.directory),
         )
         if (found !== undefined) return found.directory
         if (listed.next === null) break
@@ -461,6 +466,8 @@ export const makeProjects = (options: {
         createdAt: now,
         updatedAt: now,
       }
+      // a folder the user removed comes back only here
+      state.unremove(resolved)
       if (state.project(id) === undefined) state.putProject(record)
       yield* refreshProject(record)
       return toProjectRow(record)
@@ -514,12 +521,19 @@ export const makeProjects = (options: {
         cloning.set(target, fiber)
         return yield* Fiber.join(fiber)
       }),
-    // never adopts a derived project only to drop it again: one the registry lacks is not found
+    // Its folders are marked removed, so its sessions don't bring it back; a derived project is never adopted only to
+    // be dropped again: its folder is marked as it is.
     remove: (id) =>
       Effect.suspend(() =>
-        state.project(id) === undefined
-          ? Effect.fail(new ProjectNotFound({ projectId: id }))
-          : Effect.sync(() => state.removeProject(id)),
+        state.project(id) !== undefined
+          ? Effect.sync(() => state.removeProject(id))
+          : derivedFolder(id).pipe(
+              Effect.flatMap((directory) =>
+                directory === undefined
+                  ? Effect.fail(new ProjectNotFound({ projectId: id }))
+                  : Effect.sync(() => state.removeFolder(id, directory)),
+              ),
+            ),
       ),
     rename: (id, name) =>
       findProject(id).pipe(

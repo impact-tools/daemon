@@ -1,7 +1,8 @@
 /**
  * The daemon's own Code state, beside the engine's sessions: the project registry, the workspaces (local checkouts and
- * the worktrees the daemon made), the machine's Code settings, and the open terminals (in memory only: a terminal ends
- * with the daemon). Every row has a stable `id` and an `updatedAt`, and every change is announced to the subscribers
+ * the worktrees the daemon made), the machine's Code settings, the open terminals (in memory only: a terminal ends with
+ * the daemon), and the folders of the projects the user removed (their sessions never bring one back; adding the folder
+ * again does). Every row has a stable `id` and an `updatedAt`, and every change is announced to the subscribers
  * (`subscribe`): the replication to the web (the machine's Zero tables) mirrors them from here.
  *
  * Persisted as `<dataDir>/code/state.json` (0600 in a 0700 folder, written atomically). A file this release cannot read
@@ -64,6 +65,11 @@ interface StateFile {
   config: MachineConfig
   /** `WorkspaceCreate.idempotencyKey` → the workspace it made */
   idempotency: Record<string, string>
+  /**
+   * The folders of the projects the user removed (each project's own and its workspaces'), resolved, the oldest first:
+   * a session's folder in one of them no longer makes the replica show a project, until `ProjectAdd` adds it again.
+   */
+  removed: Array<string>
 }
 
 /** The opaque id of a folder for one table: a hash of its resolved path. */
@@ -74,7 +80,19 @@ export interface CodeState {
   readonly projects: () => ReadonlyArray<ProjectRecord>
   readonly project: (id: string) => ProjectRecord | undefined
   readonly putProject: (row: ProjectRecord) => void
+  /** Drops the project and its workspaces from the registry, and marks their folders removed ({@link CodeState.isRemoved}). */
   readonly removeProject: (id: string) => void
+  /**
+   * Removes a project known only from its sessions' folder (`id` is the folder's project id): its folder is marked as
+   * {@link CodeState.removeProject} marks a registered one's, and the removal announced.
+   */
+  readonly removeFolder: (id: string, directory: string) => void
+  /** The removed projects' folders, resolved, the oldest first. */
+  readonly removed: () => ReadonlyArray<string>
+  /** Whether `directory` is, or lies in, the folder of a project the user removed. */
+  readonly isRemoved: (directory: string) => boolean
+  /** Forgets the removed folders that are `directory` or lie in it: it is being added again. */
+  readonly unremove: (directory: string) => void
   readonly workspaces: () => ReadonlyArray<WorkspaceRecord>
   readonly workspace: (id: string) => WorkspaceRecord | undefined
   /** The workspace whose folder `directory` is, or lies in (the deepest one). */
@@ -93,6 +111,8 @@ export interface CodeState {
 }
 
 const MAX_IDEMPOTENCY_KEYS = 500
+/** Removed folders kept at most; the oldest are forgotten first (their sessions' folders show as projects again). */
+const MAX_REMOVED = 500
 
 const isWithin = (parent: string, child: string) =>
   child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep)
@@ -102,7 +122,7 @@ export const openCodeState = (dataDir: string, log: (message: string) => void = 
   const folder = path.join(dataDir, "code")
   const file = path.join(folder, "state.json")
   mkdirSync(folder, { recursive: true, mode: 0o700 })
-  let state: StateFile = { version: 1, projects: [], workspaces: [], config: {}, idempotency: {} }
+  let state: StateFile = { version: 1, projects: [], workspaces: [], config: {}, idempotency: {}, removed: [] }
   if (existsSync(file)) {
     try {
       const parsed = JSON.parse(readFileSync(file, "utf8"))
@@ -113,6 +133,9 @@ export const openCodeState = (dataDir: string, log: (message: string) => void = 
         workspaces: Array.isArray(parsed.workspaces) ? parsed.workspaces : [],
         config: parsed.config !== null && typeof parsed.config === "object" ? parsed.config : {},
         idempotency: parsed.idempotency !== null && typeof parsed.idempotency === "object" ? parsed.idempotency : {},
+        removed: Array.isArray(parsed.removed)
+          ? parsed.removed.filter((folder: unknown): folder is string => typeof folder === "string")
+          : [],
       }
     } catch (cause) {
       const aside = `${file}.unreadable-${Date.now()}`
@@ -128,6 +151,11 @@ export const openCodeState = (dataDir: string, log: (message: string) => void = 
     writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 })
     chmodSync(temporary, 0o600)
     renameSync(temporary, file)
+  }
+  /** Marks `directories` removed, the newest last (in memory: the caller saves). */
+  const markRemoved = (directories: ReadonlyArray<string>) => {
+    const marked = [...new Set(directories.map((directory) => path.resolve(directory)))]
+    state.removed = [...state.removed.filter((folder) => !marked.includes(folder)), ...marked].slice(-MAX_REMOVED)
   }
   const announce = (change: StateChange) => {
     for (const listener of listeners) {
@@ -148,12 +176,31 @@ export const openCodeState = (dataDir: string, log: (message: string) => void = 
       announce({ table: "projects", id: row.id, row })
     },
     removeProject: (id) => {
+      const project = state.projects.find((row) => row.id === id)
       const gone = state.workspaces.filter((row) => row.projectId === id)
       state.projects = state.projects.filter((row) => row.id !== id)
       state.workspaces = state.workspaces.filter((row) => row.projectId !== id)
+      if (project !== undefined) markRemoved([project.directory, ...gone.map((row) => row.directory)])
       save()
       for (const row of gone) announce({ table: "workspaces", id: row.id, row: null })
       announce({ table: "projects", id, row: null })
+    },
+    removeFolder: (id, directory) => {
+      markRemoved([directory])
+      save()
+      announce({ table: "projects", id, row: null })
+    },
+    removed: () => state.removed,
+    isRemoved: (directory) => {
+      const target = path.resolve(directory)
+      return state.removed.some((folder) => isWithin(folder, target))
+    },
+    unremove: (directory) => {
+      const target = path.resolve(directory)
+      const kept = state.removed.filter((folder) => !isWithin(target, folder))
+      if (kept.length === state.removed.length) return
+      state.removed = kept
+      save()
     },
     workspaces: () => state.workspaces,
     workspace: (id) => state.workspaces.find((row) => row.id === id),

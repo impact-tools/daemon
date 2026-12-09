@@ -28,7 +28,7 @@ browser (impact-relay.com/code) ──WSS──▶ relay (Cloudflare Worker + Du
 
 ## Status
 
-0.6.0. What works and is tested:
+0.6.1. What works and is tested:
 
 - `impactd login` (device flow as client `impact-daemon`, or a join token typed at a prompt) and the credentials file
   `~/.impactd/machine.json` (0600; a corrupted one stops the daemon with exit code 78).
@@ -56,6 +56,9 @@ browser (impact-relay.com/code) ──WSS──▶ relay (Cloudflare Worker + Du
   hard-coded list (anything outside the session's folder but reading, recursive deletes, force pushes, network scripts
   piped into an interpreter, credentials, `sudo`) never reaches the model. `bypass` asks nothing. A project the web
   knows only from a session's folder is added to the registry by the first project or workspace RPC that names it.
+- A removed project stays removed (0.6.1): `ProjectRemove` marks its folder and its workspaces' in `state.json`, so
+  their sessions (still listed, and in the replica) no longer bring it back as a project, nor does an RPC naming it;
+  `ProjectAdd` of the folder brings it back. A project known only from a session's folder is removed the same way.
 - Every model of Impact's catalogue with tools (`GET /v1/models` with the machine key, read at start, every 6 h and
   when a client names a model the list lacks): the web's model picker works for all of them.
 - Keep-awake (`--keep-awake busy|always|off`, default `busy`: only while a turn runs) and the log file

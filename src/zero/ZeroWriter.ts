@@ -8,8 +8,9 @@
  *    session's head is skipped; a gap is filled from the log first.
  * 3. Around it: the machine's registry (`server/State.ts`: projects, workspaces, terminals) mirrored as it changes, a
  *    session's workspace and project rows derived from its folder where the registry has none
- *    ({@link WorkspaceResolver}), each workspace's status and session count, and its git status after a step or turn
- *    ended, at start and every {@link GIT_POLL}.
+ *    ({@link WorkspaceResolver}; a folder of a project the user removed keeps its workspace row, never its project
+ *    row: the web's tree shows projects, History its sessions), each workspace's status and session count, and its
+ *    git status after a step or turn ended, at start and every {@link GIT_POLL}.
  *
  * Everything that waits runs in one fiber, so the store sees one writer; the registry's changes are single
  * synchronous transactions between them.
@@ -88,9 +89,12 @@ export const startZeroWriter = Effect.fnUntraced(function* (
   const resolve = options.resolve ?? (state === undefined ? folderWorkspace : registryWorkspace(state))
   const envelopes = yield* hub.subscribe
 
+  /** A folder of a project the user removed: its sessions keep their workspace, never bring back a project row. */
+  const removed = (directory: string) => state?.isRemoved(directory) === true
+
   const ensurePlace = (directory: string, at: number): WorkspacePlace => {
     const place = resolve(directory)
-    if (store.get("project", place.projectId) === undefined) {
+    if (store.get("project", place.projectId) === undefined && !removed(directory)) {
       const project = toProject(directory)
       store.put("project", {
         id: place.projectId,
@@ -242,7 +246,8 @@ export const startZeroWriter = Effect.fnUntraced(function* (
     }
     for (const project of [...store.all("project")]) {
       const id = project["id"] as string
-      if (projects.has(id) || store.where("workspace", "projectId", id).length > 0) continue
+      if (projects.has(id)) continue
+      if (!removed(project["directory"] as string) && store.where("workspace", "projectId", id).length > 0) continue
       if (state !== undefined) store.remove("project", id)
     }
     for (const id of touched) if (store.get("workspace", id) !== undefined) recountWorkspace(id)
