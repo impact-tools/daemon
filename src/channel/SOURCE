@@ -1,8 +1,0 @@
-impact-relay b321bd91d07ef1eca48131214f8d57d1ba12efac
-
-Copied byte for byte from the impact-relay monorepo by `bun run contract:sync` (scripts/sync-contract.ts):
-  packages/public-schemas/src/code -> src/protocol/contract
-  packages/code-channel/src -> src/channel
-  packages/code-channel/NOTICE -> src/channel/NOTICE
-  packages/code-channel/LICENSE-APACHE-2.0 -> src/channel/LICENSE-APACHE-2.0
-Do not edit these files here: change the monorepo, then sync.

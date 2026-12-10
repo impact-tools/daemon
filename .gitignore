@@ -1,7 +1,0 @@
-node_modules
-out
-*.tgz
-.tmp
-coverage
-vendor/zero-sqlite3-ffi/native/*/
-assets/zero/
